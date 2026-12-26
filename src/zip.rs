@@ -3,7 +3,7 @@ use std::io;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use zip::write::SimpleFileOptions;
+use zip::write::{FullFileOptions, SimpleFileOptions};
 use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::{Error, Result};
@@ -15,67 +15,139 @@ use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 /// Apply source-file metadata from `meta` to a zip `FileOptions`: the Unix
 /// permission bits (notably the executable bit) on Unix, and the modification
 /// time everywhere — the crate's default stamps the moment of compression,
-/// which discards the source mtime entirely.  Timestamps outside the DOS
-/// datetime range (pre-1980) keep the crate default.
+/// which discards the source mtime entirely.
 ///
 /// Not used for symlink entries: the `zip` crate sets their mode (`S_IFLNK`)
 /// itself, and overriding it would break symlink round-tripping.
 pub(crate) fn with_unix_mode<'k>(
-    options: zip::write::FileOptions<'k, ()>,
+    options: zip::write::FileOptions<'k, 'k, ()>,
     meta: &std::fs::Metadata,
-) -> zip::write::FileOptions<'k, ()> {
-    let options = match zip_datetime_from_meta(meta) {
-        Some(dt) => options.last_modified_time(dt),
-        None => options,
-    };
+) -> Result<FullFileOptions<'k, 'k>> {
+    let options = with_mtime(options, meta)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        options.unix_permissions(meta.permissions().mode())
+        Ok(options.unix_permissions(meta.permissions().mode()))
     }
     #[cfg(not(unix))]
     {
-        options
+        Ok(options)
     }
 }
 
-/// Convert a filesystem mtime into a zip `DateTime` (UTC components, the
-/// inverse of [`zip_datetime_to_epoch`]).  `None` only when the metadata
-/// carries no usable time at all.
-///
-/// Timestamps outside the representable 1980–2107 DOS range clamp to the
-/// nearest bound (Info-ZIP behaviour).  Returning `None` there would fall
-/// back to the crate default — which stamps the wall clock at write time, so
-/// a pre-1980 source mtime came out as "now", off by decades and different
-/// on every run.
-fn zip_datetime_from_meta(meta: &std::fs::Metadata) -> Option<zip::DateTime> {
-    // A pre-epoch mtime makes duration_since fail; clamp it like any other
-    // pre-1980 value instead of losing it.
-    let secs = match meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
-        Err(_) => 0,
+/// Record the mtime from `meta` twice: as local time in the DOS field, which
+/// every tool reads, and as UTC seconds in the extended timestamp field, which
+/// is exact and has no time zone to guess.
+fn with_mtime<'k>(
+    options: zip::write::FileOptions<'k, 'k, ()>,
+    meta: &std::fs::Metadata,
+) -> Result<FullFileOptions<'k, 'k>> {
+    let Ok(modified) = meta.modified() else {
+        return Ok(options.into_full_options());
     };
-    let dt = time::OffsetDateTime::from_unix_timestamp(secs)
+    // A pre-epoch mtime makes duration_since fail; the DOS field clamps it
+    // like any other pre-1980 value.
+    let secs = modified
+        .duration_since(std::time::UNIX_EPOCH)
         .ok()
-        .and_then(|odt| {
-            zip::DateTime::from_date_and_time(
-                odt.year().try_into().ok()?,
-                odt.month() as u8,
-                odt.day(),
-                odt.hour(),
-                odt.minute(),
-                odt.second(),
-            )
-            .ok()
-        });
-    dt.or_else(|| {
-        // 1980-01-01T00:00:00Z, the DOS floor (`DateTime::default()`).
-        if secs < 315_532_800 {
-            Some(zip::DateTime::default())
-        } else {
-            zip::DateTime::from_date_and_time(2107, 12, 31, 23, 59, 58).ok()
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+
+    let options = options.last_modified_time(epoch_to_dos(secs.unwrap_or(0)));
+    // The field is a signed 32-bit number to most readers, so times after 2038
+    // are left to the DOS field, which reaches 2107.
+    match secs.and_then(|s| i32::try_from(s).ok()) {
+        Some(secs) => Ok(options.with_extended_timestamp(Some(secs.unsigned_abs()), None, None)?),
+        None => Ok(options.into_full_options()),
+    }
+}
+
+/// Convert a unix time into a DOS timestamp in local time.
+///
+/// Timestamps outside the representable 1980–2107 range clamp to the nearest
+/// bound (Info-ZIP behavior).  The crate default would be the wall clock at
+/// write time: off by decades and different on every run.
+fn epoch_to_dos(secs: i64) -> zip::DateTime {
+    let first = zip::DateTime::default();
+    let Some(local) = local_time(secs) else {
+        return first;
+    };
+    if local.year() < 1980 {
+        return first;
+    }
+    let dos = u16::try_from(local.year()).ok().and_then(|year| {
+        zip::DateTime::from_date_and_time(
+            year,
+            local.month() as u8,
+            local.day(),
+            local.hour(),
+            local.minute(),
+            local.second(),
+        )
+        .ok()
+    });
+    dos.or_else(|| zip::DateTime::from_date_and_time(2107, 12, 31, 23, 59, 58).ok())
+        .unwrap_or(first)
+}
+
+/// The local wall-clock time at `secs`.
+///
+/// The `time` crate only looks up the local offset in single-threaded
+/// processes, and rz runs thread pools.
+#[cfg(unix)]
+fn local_time(secs: i64) -> Option<time::PrimitiveDateTime> {
+    let clock = libc::time_t::try_from(secs).ok()?;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: both pointers are valid for the call, and localtime_r fills `tm`
+    // whenever it returns non-null.
+    let tm = unsafe {
+        if libc::localtime_r(&clock, tm.as_mut_ptr()).is_null() {
+            return None;
         }
-    })
+        tm.assume_init()
+    };
+    let month = time::Month::try_from(u8::try_from(tm.tm_mon + 1).ok()?).ok()?;
+    let date =
+        time::Date::from_calendar_date(tm.tm_year + 1900, month, tm.tm_mday.try_into().ok()?)
+            .ok()?;
+    // A leap second has no DOS representation.
+    let second = tm.tm_sec.min(59).try_into().ok()?;
+    let time =
+        time::Time::from_hms(tm.tm_hour.try_into().ok()?, tm.tm_min.try_into().ok()?, second)
+            .ok()?;
+    Some(time::PrimitiveDateTime::new(date, time))
+}
+
+/// Without a way to look up the local offset, wall-clock times are UTC.
+#[cfg(not(unix))]
+fn local_time(secs: i64) -> Option<time::PrimitiveDateTime> {
+    let utc = time::OffsetDateTime::from_unix_timestamp(secs).ok()?;
+    Some(time::PrimitiveDateTime::new(utc.date(), utc.time()))
+}
+
+/// The unix time at which the local wall clock shows `local`.
+#[cfg(unix)]
+#[allow(clippy::useless_conversion)] // time_t is 32 bits wide on some targets
+fn local_to_epoch(local: time::PrimitiveDateTime) -> Option<i64> {
+    // SAFETY: every field of `tm` is an integer or a nullable pointer, for
+    // which all zeroes is a valid value.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = local.year() - 1900;
+    tm.tm_mon = i32::from(local.month() as u8) - 1;
+    tm.tm_mday = i32::from(local.day());
+    tm.tm_hour = i32::from(local.hour());
+    tm.tm_min = i32::from(local.minute());
+    tm.tm_sec = i32::from(local.second());
+    // Let mktime decide whether daylight saving time was in effect.
+    tm.tm_isdst = -1;
+    // SAFETY: `tm` is initialized and exclusively borrowed.
+    let secs = unsafe { libc::mktime(&mut tm) };
+    // -1 is also a valid time, but no DOS timestamp is that old.
+    (secs != -1).then_some(i64::from(secs))
+}
+
+#[cfg(not(unix))]
+fn local_to_epoch(local: time::PrimitiveDateTime) -> Option<i64> {
+    Some(local.assume_utc().unix_timestamp())
 }
 
 /// Translate a requested compression level into the method/level pair the
@@ -92,16 +164,7 @@ pub(crate) fn compression_settings(level: Option<u32>) -> (CompressionMethod, Op
 }
 
 pub fn compress(inputs: &[Utf8PathBuf], output: &Utf8Path, opts: &CompressOpts<'_>) -> Result<()> {
-    let inputs = filter::validate_inputs(inputs, opts)?;
-
-    let file = fs_err::File::create(output)?;
-    let result = write_archive(file, &inputs, opts);
-    if result.is_err() {
-        // `ZipWriter`'s `Drop` finalises whatever was written, so bailing out
-        // mid-run would otherwise leave a valid-but-empty archive on disk.
-        let _ = fs_err::remove_file(output);
-    }
-    result
+    crate::output::create_archive(inputs, output, opts, write_archive)
 }
 
 fn write_archive(
@@ -132,12 +195,12 @@ fn write_archive(
                 write_symlink_entry(&mut zip, input, &name, options, opts)?;
             } else if meta.is_dir() {
                 if opts.no_recursion {
-                    zip.add_directory(format!("{name}/"), with_unix_mode(options, &meta))?;
+                    zip.add_directory(format!("{name}/"), with_unix_mode(options, &meta)?)?;
                 } else {
                     add_dir_walked(&mut zip, input, &name, options, opts)?;
                 }
             } else if !filter::skip_unarchivable_special(&meta, &name) {
-                zip.start_file(&name, with_unix_mode(options, &meta))?;
+                zip.start_file(&name, with_unix_mode(options, &meta)?)?;
                 let mut f = fs_err::File::open(input)?;
                 let size = io::copy(&mut f, &mut zip)?;
                 opts.progress.set_entry(&name);
@@ -152,12 +215,12 @@ fn write_archive(
                 write_symlink_entry(&mut zip, input, &name, base_options, opts)?;
             } else if meta.is_dir() {
                 if opts.no_recursion {
-                    zip.add_directory(format!("{name}/"), with_unix_mode(base_options, &meta))?;
+                    zip.add_directory(format!("{name}/"), with_unix_mode(base_options, &meta)?)?;
                 } else {
                     add_dir_walked(&mut zip, input, &name, base_options, opts)?;
                 }
             } else if !filter::skip_unarchivable_special(&meta, &name) {
-                zip.start_file(&name, with_unix_mode(base_options, &meta))?;
+                zip.start_file(&name, with_unix_mode(base_options, &meta)?)?;
                 let mut f = fs_err::File::open(input)?;
                 let size = io::copy(&mut f, &mut zip)?;
                 opts.progress.set_entry(&name);
@@ -166,8 +229,7 @@ fn write_archive(
         }
     }
 
-    let file = zip.finish()?.into_inner().map_err(|e| e.into_error())?;
-    file.sync_all()?;
+    zip.finish()?.into_inner().map_err(|e| e.into_error())?;
     Ok(())
 }
 
@@ -177,7 +239,7 @@ fn add_dir_walked<'k>(
     zip: &mut ZipWriter<std::io::BufWriter<fs_err::File>>,
     dir: &Utf8Path,
     prefix: &str,
-    options: zip::write::FileOptions<'k, ()>,
+    options: zip::write::FileOptions<'k, 'k, ()>,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
     filter::walk_dir(dir, prefix, opts, &mut |entry| {
@@ -197,7 +259,7 @@ fn add_dir_walked<'k>(
             if !entry.is_dir && filter::skip_unarchivable_special(&meta, &entry.archive_name) {
                 return Ok(());
             }
-            let entry_options = with_unix_mode(options, &meta);
+            let entry_options = with_unix_mode(options, &meta)?;
             if entry.is_dir {
                 zip.add_directory(format!("{}/", entry.archive_name), entry_options)?;
             } else {
@@ -225,7 +287,7 @@ pub(crate) fn write_symlink_entry<'k, W: io::Write + io::Seek>(
     zip: &mut ZipWriter<W>,
     link_path: &Utf8Path,
     archive_name: &str,
-    options: zip::write::FileOptions<'k, ()>,
+    options: zip::write::FileOptions<'k, 'k, ()>,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
     let target = fs_err::read_link(link_path)?;
@@ -235,15 +297,8 @@ pub(crate) fn write_symlink_entry<'k, W: io::Write + io::Seek>(
     // Stamp the link's own mtime; the default would record the moment of
     // compression.  The mode is left to the crate (S_IFLNK | 0o777) — see the
     // doc comment.
-    let options = match fs_err::symlink_metadata(link_path)
-        .ok()
-        .as_ref()
-        .and_then(zip_datetime_from_meta)
-    {
-        Some(dt) => options.last_modified_time(dt),
-        None => options,
-    };
-    zip.add_symlink_from_path(archive_name, target_str, options)?;
+    let options = with_mtime(options, &fs_err::symlink_metadata(link_path)?)?;
+    zip.add_symlink(archive_name, target_str, options)?;
     opts.progress.set_entry(archive_name);
     opts.progress.inc(target_str.len() as u64);
     Ok(())
@@ -256,28 +311,29 @@ pub(crate) fn write_symlink_entry<'k, W: io::Write + io::Seek>(
 /// a hostile entry from becoming an unbounded read.
 pub(crate) const MAX_SYMLINK_TARGET: u64 = 8 * 1024;
 
-/// Extract a zip symlink entry to `out_path`.
+/// Extract a zip symlink entry to `dest_path` inside `output`.
 ///
 /// On Unix, creates a real symlink via `std::os::unix::fs::symlink`.  On other
 /// platforms, falls back to writing the link target as a plain text file —
 /// mirroring what typical Windows unzip tools do when they encounter a POSIX
 /// symlink entry they can't materialise.
 ///
-/// Rejects absolute targets and any `..` component via
-/// [`filter::safe_link_target`] — the same guard the tar path uses — so a later
-/// entry cannot be written *through* a freshly-created symlink into territory
-/// outside the output root (the classic symlink-based zip-slip).
+/// Rejects targets that lead outside `output` via
+/// [`filter::check_symlink_on_disk`] — the same guard the tar path uses — so a
+/// later entry cannot be written *through* a freshly-created symlink into
+/// territory outside the output root (the classic symlink-based zip-slip).
 ///
-/// Any path still present at `out_path` is removed first, because
+/// Any path still present there is removed first, because
 /// `symlink(2)` fails if the target already exists.  Presence is re-checked
 /// here rather than trusted from the caller's earlier stat: the `--backup`
 /// branch renames the original away in between, and acting on the stale
 /// answer used to abort the extraction with NotFound.
 fn extract_symlink_entry(
     entry: &mut zip::read::ZipFile<'_, fs_err::File>,
-    out_path: &Utf8Path,
+    output: &Utf8Path,
     dest_path: &Utf8Path,
 ) -> Result<u64> {
+    let out_path = &output.join(dest_path);
     // Never size this from `entry.size()`.  That is the central directory's
     // uncompressed_size, which the crate returns verbatim and never validates
     // against the actual content, so a ZIP64 entry can declare u64::MAX with
@@ -299,7 +355,7 @@ fn extract_symlink_entry(
     let target = std::str::from_utf8(&target_bytes)
         .map_err(|_| Error::InvalidUtf8Path(dest_path.to_string()))?;
 
-    filter::safe_link_target(dest_path.as_str(), target)?;
+    filter::check_symlink_on_disk(output, out_path, target)?;
 
     if fs_err::symlink_metadata(out_path).is_ok() {
         fs_err::remove_file(out_path)?;
@@ -479,7 +535,7 @@ fn plan_destinations(
         // Raw access: names and directory-ness come from the central directory,
         // so planning costs no decompression and needs no password.
         let entry = archive.by_index_raw(index)?;
-        let name = Utf8PathBuf::from(entry.name());
+        let name = Utf8PathBuf::from(entry.name()?.into_owned());
         let is_dir = entry.is_dir();
         let unix_mode = entry.unix_mode();
         drop(entry);
@@ -601,11 +657,7 @@ fn extract_entry(
             let backup = Utf8PathBuf::from(format!("{out_path}{suffix}"));
             fs_err::rename(&out_path, &backup)?;
         } else if opts.keep_newer {
-            let entry_mtime = entry
-                .last_modified()
-                .map(zip_datetime_to_epoch)
-                .unwrap_or(0);
-            if filter::is_existing_newer(&out_path, entry_mtime)? {
+            if filter::is_existing_newer(&out_path, entry_mtime(&entry).secs)? {
                 return Ok(());
             }
         } else if opts.no_overwrite {
@@ -616,7 +668,7 @@ fn extract_entry(
     }
 
     if entry.is_symlink() {
-        let written = extract_symlink_entry(&mut entry, &out_path, dest_path)?;
+        let written = extract_symlink_entry(&mut entry, output, dest_path)?;
         opts.progress.set_entry(dest_path.as_str());
         opts.progress.inc(written);
     } else {
@@ -656,7 +708,7 @@ pub fn decompress_to_writer<W: std::io::Write>(
 
     for i in 0..archive.len() {
         let mut entry = open_zip_entry(&mut archive, i, opts.password.as_deref())?;
-        let name = Utf8PathBuf::from(entry.name());
+        let name = Utf8PathBuf::from(entry.name()?.into_owned());
 
         // Reject entries that attempt path traversal.
         filter::safe_entry_path(name.as_str())?;
@@ -712,7 +764,7 @@ pub fn test(
                 .as_mut()
                 .ok_or_else(|| Error::Io(io::Error::other("failed to open zip archive")))?;
             let mut entry = open_zip_entry(archive, i, password.as_deref())?;
-            let name = entry.name().to_owned();
+            let name = entry.name()?.into_owned();
             progress.set_entry(&name);
             let written = io::copy(&mut entry, &mut io::sink())?;
             progress.inc(written);
@@ -732,12 +784,9 @@ pub fn list(input: &Utf8Path) -> Result<Vec<Entry>> {
         let entry = archive.by_index_raw(i)?;
         let read_target = entry.is_symlink() && !entry.encrypted();
         let mut listed = Entry {
-            path: Utf8PathBuf::from(entry.name()),
+            path: Utf8PathBuf::from(entry.name()?.into_owned()),
             size: entry.size(),
-            mtime: entry
-                .last_modified()
-                .map(zip_datetime_to_epoch)
-                .unwrap_or(0),
+            mtime: entry_mtime(&entry).secs,
             mode: entry.unix_mode().unwrap_or(0),
             is_dir: entry.is_dir(),
             link_target: None,
@@ -818,21 +867,42 @@ fn open_zip_entry<'a>(
     }
 }
 
-/// Convert a zip `DateTime` to a unix epoch (seconds since 1970-01-01).
-/// Returns 0 for any invalid or pre-epoch date.
-fn zip_datetime_to_epoch(dt: zip::DateTime) -> u64 {
-    let Some(month) = time::Month::try_from(dt.month()).ok() else {
-        return 0;
-    };
-    let Some(date) = time::Date::from_calendar_date(dt.year() as i32, month, dt.day()).ok() else {
-        return 0;
-    };
-    let Some(time) = time::Time::from_hms(dt.hour(), dt.minute(), dt.second()).ok() else {
-        return 0;
-    };
+/// The modification time stored for a zip entry.
+pub(crate) struct EntryMtime {
+    /// Unix time, 0 when the entry has no usable timestamp.
+    pub(crate) secs: u64,
+    /// False when it comes from the DOS field, which drops the odd second.
+    pub(crate) exact: bool,
+}
 
-    let stamp = time::PrimitiveDateTime::new(date, time)
-        .assume_utc()
-        .unix_timestamp();
-    if stamp >= 0 { stamp as u64 } else { 0 }
+/// Read an entry's mtime from the extended timestamp field, or else from the
+/// DOS field as local time.
+pub(crate) fn entry_mtime<R: io::Read>(entry: &zip::read::ZipFile<'_, R>) -> EntryMtime {
+    let extended = entry.extra_data_fields().find_map(|field| match field {
+        zip::ExtraField::ExtendedTimestamp(stamp) => stamp.mod_time(),
+        _ => None,
+    });
+    // Larger values are negative numbers to the tools that wrote them, or
+    // times after 2038; the DOS field tells which.
+    if let Some(secs) = extended.filter(|secs| i32::try_from(*secs).is_ok()) {
+        return EntryMtime {
+            secs: secs.into(),
+            exact: true,
+        };
+    }
+    EntryMtime {
+        secs: entry.last_modified().and_then(dos_to_epoch).unwrap_or(0),
+        exact: false,
+    }
+}
+
+/// Convert a DOS timestamp in local time to a unix time.  `None` for an
+/// invalid date.
+fn dos_to_epoch(dt: zip::DateTime) -> Option<u64> {
+    let month = time::Month::try_from(dt.month()).ok()?;
+    let date = time::Date::from_calendar_date(dt.year().into(), month, dt.day()).ok()?;
+    let time = time::Time::from_hms(dt.hour(), dt.minute(), dt.second()).ok()?;
+    local_to_epoch(time::PrimitiveDateTime::new(date, time))?
+        .try_into()
+        .ok()
 }

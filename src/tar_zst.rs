@@ -1,4 +1,4 @@
-use std::io::{self, BufReader, BufWriter, Cursor};
+use std::io::{self, BufReader, BufWriter, Cursor, Read};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rayon::iter::ParallelIterator;
@@ -7,6 +7,7 @@ use ruzstd::encoding::CompressionLevel;
 
 use crate::error::{Error, Result};
 use crate::filter;
+use crate::output::create_archive;
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 /// Block size for parallel zstd compression (1 MiB).
@@ -21,45 +22,37 @@ const PARALLEL_BLOCK_SIZE: usize = 1024 * 1024;
 // ── Compress ──────────────────────────────────────────────────────────────────
 
 pub fn compress(inputs: &[Utf8PathBuf], output: &Utf8Path, opts: &CompressOpts<'_>) -> Result<()> {
-    let inputs = filter::validate_inputs(inputs, opts)?;
-    let level = resolve_zstd_level(opts.level)?;
-
-    let mut tar_data = Vec::new();
-    {
-        let mut builder = tar::Builder::new(&mut tar_data);
-        builder.follow_symlinks(opts.follow_symlinks);
-        filter::append_inputs(&mut builder, &inputs, opts)?;
-        builder.into_inner()?;
-    }
-
-    let file = fs_err::File::create(output)?;
-    let mut buf = BufWriter::new(file);
-    parallel_zst_compress(&tar_data, &mut buf, level)?;
-    let file = buf.into_inner().map_err(std::io::Error::other)?;
-    file.sync_all()?;
-
-    Ok(())
+    create_archive(inputs, output, opts, |file, inputs, opts| {
+        write_archive(inputs, file, opts)
+    })
 }
-
-// ── Compress to writer ───────────────────────────────────────────────────────
 
 pub fn compress_to_writer<W: std::io::Write>(
     inputs: &[Utf8PathBuf],
-    mut writer: W,
+    writer: W,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
     let inputs = filter::validate_inputs(inputs, opts)?;
+    write_archive(&inputs, writer, opts)
+}
+
+fn write_archive<W: std::io::Write>(
+    inputs: &[Utf8PathBuf],
+    writer: W,
+    opts: &CompressOpts<'_>,
+) -> Result<()> {
     let level = resolve_zstd_level(opts.level)?;
 
-    let mut tar_data = Vec::new();
-    {
-        let mut builder = tar::Builder::new(&mut tar_data);
-        builder.follow_symlinks(opts.follow_symlinks);
-        filter::append_inputs(&mut builder, &inputs, opts)?;
-        builder.into_inner()?;
-    }
+    // Buffer the tar archive in memory, then compress it in parallel blocks.
+    let mut builder = tar::Builder::new(Vec::new());
+    builder.follow_symlinks(opts.follow_symlinks);
+    filter::append_inputs(&mut builder, inputs, opts)?;
+    let tar_data = builder.into_inner()?;
 
-    parallel_zst_compress(&tar_data, &mut writer, level)?;
+    let mut buf = BufWriter::new(writer);
+    parallel_zst_compress(&tar_data, &mut buf, level)?;
+    let mut writer = buf.into_inner().map_err(io::Error::from)?;
+    writer.flush()?;
     Ok(())
 }
 
@@ -108,8 +101,8 @@ fn parallel_zst_compress<W: io::Write>(
 
 pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>) -> Result<()> {
     let decoder = open_decoder(input)?;
-    let mut archive = tar::Archive::new(decoder);
-    filter::unpack_tar_filtered(&mut archive, output, opts)?;
+    let archive = tar::Archive::new(decoder);
+    filter::unpack_tar_filtered(archive, output, opts)?;
     Ok(())
 }
 
@@ -119,8 +112,8 @@ pub fn decompress_from_reader<R: std::io::Read>(
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
     let decoder = MultiFrameDecoder::new(reader).map_err(std::io::Error::other)?;
-    let mut archive = tar::Archive::new(decoder);
-    filter::unpack_tar_filtered(&mut archive, output, opts)?;
+    let archive = tar::Archive::new(decoder);
+    filter::unpack_tar_filtered(archive, output, opts)?;
     Ok(())
 }
 
@@ -132,8 +125,8 @@ pub fn decompress_to_writer<W: std::io::Write>(
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
     let decoder = open_decoder(input)?;
-    let mut archive = tar::Archive::new(decoder);
-    filter::extract_tar_to_writer(&mut archive, writer, opts)
+    let archive = tar::Archive::new(decoder);
+    filter::extract_tar_to_writer(archive, writer, opts)
 }
 
 pub fn decompress_reader_to_writer<R: std::io::Read, W: std::io::Write>(
@@ -142,31 +135,31 @@ pub fn decompress_reader_to_writer<R: std::io::Read, W: std::io::Write>(
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
     let decoder = MultiFrameDecoder::new(reader).map_err(std::io::Error::other)?;
-    let mut archive = tar::Archive::new(decoder);
-    filter::extract_tar_to_writer(&mut archive, writer, opts)
+    let archive = tar::Archive::new(decoder);
+    filter::extract_tar_to_writer(archive, writer, opts)
 }
 
 // ── Test ──────────────────────────────────────────────────────────────────────
 
 pub fn test(input: &Utf8Path, progress: &dyn crate::progress::ProgressReport) -> Result<()> {
     let decoder = open_decoder(input)?;
-    let mut archive = tar::Archive::new(decoder);
-    filter::verify_tar_entries(&mut archive, progress)
+    let archive = tar::Archive::new(decoder);
+    filter::verify_tar_entries(archive, progress)
 }
 
 // ── List ──────────────────────────────────────────────────────────────────────
 
 pub fn list(input: &Utf8Path) -> Result<Vec<Entry>> {
     let decoder = open_decoder(input)?;
-    let mut archive = tar::Archive::new(decoder);
-    filter::list_tar_entries(&mut archive)
+    let archive = tar::Archive::new(decoder);
+    filter::list_tar_entries(archive)
 }
 
 /// List entries from an arbitrary reader (e.g. stdin).
 pub fn list_from_reader<R: std::io::Read>(reader: R) -> Result<Vec<Entry>> {
     let decoder = MultiFrameDecoder::new(reader)?;
-    let mut archive = tar::Archive::new(decoder);
-    filter::list_tar_entries(&mut archive)
+    let archive = tar::Archive::new(decoder);
+    filter::list_tar_entries(archive)
 }
 
 /// Verify entries from an arbitrary reader (e.g. stdin).
@@ -175,8 +168,8 @@ pub fn test_from_reader<R: std::io::Read>(
     progress: &dyn crate::progress::ProgressReport,
 ) -> Result<()> {
     let decoder = MultiFrameDecoder::new(reader)?;
-    let mut archive = tar::Archive::new(decoder);
-    filter::verify_tar_entries(&mut archive, progress)
+    let archive = tar::Archive::new(decoder);
+    filter::verify_tar_entries(archive, progress)
 }
 
 // ── Info ──────────────────────────────────────────────────────────────────────
@@ -185,8 +178,8 @@ pub fn info(input: &Utf8Path) -> Result<ArchiveInfo> {
     let compressed_size = fs_err::metadata(input)?.len();
 
     let decoder = open_decoder(input)?;
-    let mut archive = tar::Archive::new(decoder);
-    let (entry_count, total_uncompressed) = filter::count_tar_entries(&mut archive)?;
+    let archive = tar::Archive::new(decoder);
+    let (entry_count, total_uncompressed) = filter::count_tar_entries(archive)?;
 
     Ok(ArchiveInfo {
         format: "tar-zst",
@@ -205,8 +198,8 @@ pub fn info_from_reader<R: std::io::Read>(reader: R) -> Result<ArchiveInfo> {
     let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let counting = filter::CountingReader::new(reader, std::sync::Arc::clone(&counter));
     let decoder = MultiFrameDecoder::new(counting).map_err(std::io::Error::other)?;
-    let mut archive = tar::Archive::new(decoder);
-    let (entry_count, total_uncompressed) = filter::count_tar_entries(&mut archive)?;
+    let archive = tar::Archive::new(decoder);
+    let (entry_count, total_uncompressed) = filter::count_tar_entries(archive)?;
 
     Ok(ArchiveInfo {
         format: "tar-zst",
@@ -240,68 +233,122 @@ fn open_decoder(input: &Utf8Path) -> Result<MultiFrameDecoder<BufReader<fs_err::
 
 /// Zstd decoder that handles multiple concatenated frames.
 ///
-/// `ruzstd::StreamingDecoder` only decodes a single frame. When parallel
-/// compression produces multiple frames, this wrapper detects frame boundaries
-/// via `into_inner()` and re-initialises a new decoder for each subsequent
-/// frame.
+/// `ruzstd::StreamingDecoder` decodes a single frame and leaves the rest of the
+/// format to its caller: moving on to the next frame, skipping the frames that
+/// hold no archive data, and comparing content checksums.
 ///
 /// Exposed to the crate so the `modify` read-rewrite path can decode the same
 /// multi-frame archives this module produces — a single-frame decoder there
 /// would silently truncate any archive larger than one block.
 pub(crate) struct MultiFrameDecoder<R: io::Read> {
-    state: DecoderState<R>,
+    /// `None` once the source is exhausted.
+    frame: Option<Box<FrameReader<R>>>,
 }
 
-enum DecoderState<R: io::Read> {
-    Active(Box<ruzstd::decoding::StreamingDecoder<R, ruzstd::decoding::FrameDecoder>>),
-    /// Source is available between frames (previous decoder finished).
-    Between(R),
-    /// All frames consumed or source exhausted.
-    Done,
+type FrameReader<R> =
+    ruzstd::decoding::StreamingDecoder<ReplayMagic<R>, ruzstd::decoding::FrameDecoder>;
+
+const MAGIC_LEN: usize = 4;
+
+/// Magic numbers of skippable frames, which carry application data that
+/// decoders must ignore.
+const SKIPPABLE_MAGICS: std::ops::RangeInclusive<u32> = 0x184D_2A50..=0x184D_2A5F;
+
+/// Hands out a frame's magic number again after it was read to find out whether
+/// there is a frame at all.  `ruzstd` reports the end of the source and a
+/// truncated header as the same error.
+struct ReplayMagic<R> {
+    magic: [u8; MAGIC_LEN],
+    replayed: usize,
+    source: R,
+}
+
+impl<R: io::Read> io::Read for ReplayMagic<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let pending = &self.magic[self.replayed..];
+        if pending.is_empty() {
+            return self.source.read(buf);
+        }
+        let n = pending.len().min(buf.len());
+        buf[..n].copy_from_slice(&pending[..n]);
+        self.replayed += n;
+        Ok(n)
+    }
+}
+
+/// Open the next data frame, skipping skippable ones.  Returns `None` when the
+/// source ends where a frame would start.
+fn next_frame<R: io::Read>(mut source: R) -> io::Result<Option<Box<FrameReader<R>>>> {
+    loop {
+        let magic = filter::read_prefix(&mut source, MAGIC_LEN)?;
+        if magic.is_empty() {
+            return Ok(None);
+        }
+        let magic: [u8; MAGIC_LEN] = magic
+            .try_into()
+            .map_err(|_| truncated("zstd frame header"))?;
+
+        if SKIPPABLE_MAGICS.contains(&u32::from_le_bytes(magic)) {
+            let mut len = [0u8; 4];
+            source.read_exact(&mut len)?;
+            let len = u64::from(u32::from_le_bytes(len));
+            let skipped = io::copy(&mut source.by_ref().take(len), &mut io::sink())?;
+            if skipped != len {
+                return Err(truncated("zstd skippable frame"));
+            }
+            continue;
+        }
+
+        let source = ReplayMagic {
+            magic,
+            replayed: 0,
+            source,
+        };
+        let frame = ruzstd::decoding::StreamingDecoder::new(source).map_err(io::Error::other)?;
+        return Ok(Some(Box::new(frame)));
+    }
+}
+
+fn truncated(what: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, format!("truncated {what}"))
+}
+
+/// Compare a fully read frame against its content checksum, if it has one.
+fn verify_frame_checksum(decoder: &ruzstd::decoding::FrameDecoder) -> io::Result<()> {
+    match decoder.get_checksum_from_data() {
+        Some(stored) if decoder.get_calculated_checksum() != Some(stored) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "zstd content checksum mismatch",
+        )),
+        _ => Ok(()),
+    }
 }
 
 impl<R: io::Read> MultiFrameDecoder<R> {
     pub(crate) fn new(source: R) -> io::Result<Self> {
-        let decoder = ruzstd::decoding::StreamingDecoder::new(source).map_err(io::Error::other)?;
-        Ok(Self {
-            state: DecoderState::Active(Box::new(decoder)),
-        })
+        let frame = next_frame(source)?.ok_or_else(|| truncated("zstd stream"))?;
+        Ok(Self { frame: Some(frame) })
     }
 }
 
 impl<R: io::Read> io::Read for MultiFrameDecoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            match &mut self.state {
-                DecoderState::Active(decoder) => {
-                    let n = decoder.read(buf)?;
-                    if n > 0 {
-                        return Ok(n);
-                    }
-                    // Frame exhausted — reclaim source for next frame.
-                    let old = std::mem::replace(&mut self.state, DecoderState::Done);
-                    if let DecoderState::Active(decoder) = old {
-                        self.state = DecoderState::Between(decoder.into_inner());
-                    }
-                }
-                DecoderState::Between(_) => {
-                    let old = std::mem::replace(&mut self.state, DecoderState::Done);
-                    if let DecoderState::Between(source) = old {
-                        match ruzstd::decoding::StreamingDecoder::new(source) {
-                            Ok(decoder) => {
-                                self.state = DecoderState::Active(Box::new(decoder));
-                            }
-                            Err(_) => {
-                                // No more valid frames (e.g. EOF reached during
-                                // header read) — treat as end of stream.
-                                return Ok(0);
-                            }
-                        }
-                    }
-                }
-                DecoderState::Done => return Ok(0),
+        // A zero-length read returns 0 without the frame having ended.
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while let Some(frame) = &mut self.frame {
+            let n = frame.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            if let Some(finished) = self.frame.take() {
+                let (source, decoder) = finished.into_parts();
+                verify_frame_checksum(&decoder)?;
+                self.frame = next_frame(source.source)?;
             }
         }
+        Ok(0)
     }
 }
 

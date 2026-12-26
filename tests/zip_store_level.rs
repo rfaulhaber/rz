@@ -42,7 +42,7 @@ fn assert_stored_round_trip(tmp: &Utf8Path, level_args: &[&str]) -> TestResult {
         let file = fs_err::File::open(&archive)?;
         let mut zip = ::zip::ZipArchive::new(file)?;
         let entry = zip.by_index_raw(0)?;
-        assert_eq!(entry.name(), "payload.bin");
+        assert_eq!(entry.name()?, "payload.bin");
         assert_eq!(
             entry.compression(),
             ::zip::CompressionMethod::Stored,

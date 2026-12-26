@@ -186,11 +186,11 @@ fn zip_sources_preserve_directory_modes() -> TestResult {
     Ok(())
 }
 
-/// Out-of-DOS-range mtimes clamp to the 1980 floor when writing zip; the
-/// crate default would stamp the conversion wall-clock, off by decades and
-/// different on every run.
+/// The DOS field of a zip starts at 1980 and clamps older mtimes; the crate
+/// default would stamp the conversion wall-clock, off by decades and different
+/// on every run.  The extended timestamp field still holds the exact time.
 #[test]
-fn pre_1980_mtimes_clamp_to_the_dos_floor_in_zip() -> TestResult {
+fn pre_1980_mtimes_survive_in_zip() -> TestResult {
     let (_guard, tmp) = temp_dir()?;
     let tree = tmp.join("pre");
     fs_err::create_dir_all(&tree)?;
@@ -210,7 +210,16 @@ fn pre_1980_mtimes_clamp_to_the_dos_floor_in_zip() -> TestResult {
         .find(|r| r["path"].as_str().is_some_and(|p| p.ends_with("old.txt")))
         .and_then(|r| r["mtime"].as_u64())
         .ok_or("old.txt missing from listing")?;
-    assert_eq!(mtime, 315_532_800, "1975 must clamp to 1980-01-01, not 'now'");
+    assert_eq!(mtime, 170_856_000);
+
+    let mut zip = zip::ZipArchive::new(fs_err::File::open(&out)?)?;
+    for i in 0..zip.len() {
+        let entry = zip.by_index(i)?;
+        if entry.name()?.ends_with("old.txt") {
+            let year = entry.last_modified().map(|dt| dt.year());
+            assert_eq!(year, Some(1980), "1975 must clamp to 1980, not 'now'");
+        }
+    }
     Ok(())
 }
 

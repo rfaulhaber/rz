@@ -190,6 +190,32 @@ fn read_block<R: Read + ?Sized>(reader: &mut R, buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
+/// Read the block where a header is expected, or return `false` at the end of
+/// the input.  GNU tar accepts an archive with no terminator, so an input that
+/// ends between two blocks is complete.
+///
+/// Errors from the reader are passed on, including `UnexpectedEof`: that is how
+/// a decompressor reports a truncated stream, and `read_exact` would make it
+/// indistinguishable from a real end.
+fn read_header_block<R: Read + ?Sized>(reader: &mut R, block: &mut [u8; BLOCK]) -> Result<bool> {
+    let mut filled = 0;
+    while filled < BLOCK {
+        match reader.read(&mut block[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if filled == BLOCK {
+        return Ok(true);
+    }
+    if block[..filled].iter().any(|&b| b != 0) {
+        return Err(corrupt("unexpected end of archive"));
+    }
+    Ok(false)
+}
+
 /// Pax override values parsed from an `x` header's records.
 #[derive(Default)]
 struct PaxOverrides {
@@ -284,14 +310,7 @@ fn process<R: Read + ?Sized, W: Write>(reader: &mut R, mut sink: Sink<'_, W>) ->
     let mut body_end: u64 = 0;
 
     let mut block = [0u8; BLOCK];
-    loop {
-        match reader.read_exact(&mut block) {
-            Ok(()) => {}
-            // EOF exactly at a block boundary with no terminator: GNU tar
-            // tolerates this, so we do too.
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-            Err(e) => return Err(e.into()),
-        }
+    while read_header_block(reader, &mut block)? {
         if block.iter().all(|&b| b == 0) {
             break;
         }
@@ -448,6 +467,10 @@ fn process<R: Read + ?Sized, W: Write>(reader: &mut R, mut sink: Sink<'_, W>) ->
             }
         }
     }
+
+    // A compressed stream carries its checksum past the tar terminator, and a
+    // rewrite must not go ahead on data that fails it.
+    std::io::copy(reader, &mut std::io::sink())?;
 
     Ok(Scan { entries, body_end })
 }

@@ -212,6 +212,12 @@ pub fn walk_dir<F>(
 where
     F: FnMut(WalkEntry) -> Result<()>,
 {
+    let visit = &mut |entry: WalkEntry| {
+        if !entry.is_dir && is_skipped_file(&entry.fs_path, opts) {
+            return Ok(());
+        }
+        visit(entry)
+    };
     if opts.exclude_vcs_ignores {
         walk_dir_vcs(dir, prefix, &opts.excludes, opts.follow_symlinks, visit)
     } else {
@@ -223,6 +229,20 @@ where
         })?;
         walk_dir_simple(dir, prefix, &opts.excludes, opts.follow_symlinks, visit)
     }
+}
+
+/// Returns `true` when `path` is one of the files in `opts.skip_files`.  A
+/// symlink to one counts only when links are followed; otherwise it is stored
+/// as a link.
+fn is_skipped_file(path: &Utf8Path, opts: &CompressOpts<'_>) -> bool {
+    if opts.skip_files.is_empty() {
+        return false;
+    }
+    let is_link = fs_err::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+    if is_link && !opts.follow_symlinks {
+        return false;
+    }
+    crate::output::FileId::of_path(path).is_some_and(|id| opts.skip_files.contains(&id))
 }
 
 /// Standard directory walk (no VCS-ignore awareness).
@@ -352,26 +372,86 @@ pub fn safe_entry_path(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate that a symlink/hardlink target doesn't escape the output directory.
+/// Check, from the names alone, that the symlink `link` stays inside the output
+/// directory when it points to `target`.
 ///
-/// The `tar` crate's default `Entry::unpack` will happily create a symlink
-/// with an absolute or `..`-containing target, which opens a path-traversal
-/// hole: a subsequent entry whose name resolves *through* the symlink writes
-/// outside the extraction root.
-///
-/// Rejecting absolute paths and any `..` in targets closes the common
-/// attack vector.  Legitimate intra-archive symlinks (e.g. `bin/sh ->
-/// busybox`) remain valid.
+/// `link` is the link's own path relative to that directory.  This is what
+/// `--dry-run` can tell without the files; extraction uses
+/// [`check_symlink_on_disk`].
 pub fn safe_link_target(link: &str, target: &str) -> Result<()> {
-    if Utf8Path::new(target).is_absolute() {
-        return Err(Error::PathTraversal(format!("{link} -> {target}")));
+    let depth = Utf8Path::new(link).parent().map_or(0, |parent| {
+        parent
+            .components()
+            .filter(|c| matches!(c, camino::Utf8Component::Normal(_)))
+            .count()
+    });
+    match leading_parents(target) {
+        Some(parents) if parents <= depth => Ok(()),
+        _ => Err(Error::PathTraversal(format!("{link} -> {target}"))),
     }
-    for component in Utf8Path::new(target).components() {
-        if matches!(component, camino::Utf8Component::ParentDir) {
-            return Err(Error::PathTraversal(format!("{link} -> {target}")));
-        }
+}
+
+/// Check that a symlink about to be created at `dest` stays inside `output`
+/// when it points to `target`.
+///
+/// An entry extracted later is written *through* the link, so a link that leads
+/// outside turns into a write outside.  Three rules keep every link inside, and
+/// with it every path that passes through any number of them:
+///
+/// - `..` is counted from the directory that really holds the link.  With
+///   `a/b/up -> ../..`, the parent of `a/b/up/x` is `output` itself.
+/// - `..` may only come first.  What `q/r/../..` means depends on whether `q`
+///   is a link, which a later entry can change.
+/// - Absolute targets are rejected.
+///
+/// The parent directory of `dest` has to exist.
+pub fn check_symlink_on_disk(output: &Utf8Path, dest: &Utf8Path, target: &str) -> Result<()> {
+    let escapes = || {
+        let link = dest.strip_prefix(output).unwrap_or(dest);
+        Error::PathTraversal(format!("{link} -> {target}"))
+    };
+    let parents = leading_parents(target).ok_or_else(escapes)?;
+    if parents == 0 {
+        return Ok(());
+    }
+
+    let root = fs_err::canonicalize(non_empty(output))?;
+    let holder = fs_err::canonicalize(non_empty(dest.parent().unwrap_or(output)))?;
+    let depth = holder
+        .strip_prefix(&root)
+        .map_err(|_| escapes())?
+        .components()
+        .count();
+    if parents > depth {
+        return Err(escapes());
     }
     Ok(())
+}
+
+/// An empty relative path means the current directory, but the system calls
+/// reject it.
+fn non_empty(path: &Utf8Path) -> &Utf8Path {
+    if path.as_str().is_empty() {
+        Utf8Path::new(".")
+    } else {
+        path
+    }
+}
+
+/// Count the `..` components at the start of a link target.  `None` when the
+/// target is absolute or has a `..` further in.
+fn leading_parents(target: &str) -> Option<usize> {
+    let mut parents = 0;
+    let mut named = false;
+    for component in Utf8Path::new(target).components() {
+        match component {
+            camino::Utf8Component::CurDir => {}
+            camino::Utf8Component::ParentDir if !named => parents += 1,
+            camino::Utf8Component::Normal(_) => named = true,
+            _ => return None,
+        }
+    }
+    Some(parents)
 }
 
 // ── Symlink helper ──────────────────────────────────────────────────────────
@@ -459,6 +539,8 @@ fn stat_input_raw(path: &Utf8Path, follow_symlinks: bool) -> std::io::Result<std
 ///   - reported as [`Error::CannotReadInput`] (default), aborting the whole
 ///     operation before the output file is touched, or
 ///   - warned to stderr and skipped (when `opts.ignore_failed_read` is set).
+/// - Inputs that are the output archive itself are warned about and skipped,
+///   so that `rz compress * -o out.tar` can be repeated.
 /// - If no inputs survive validation, returns [`Error::NoReadableInputs`]
 ///   so we never write an empty archive.
 ///
@@ -478,6 +560,14 @@ pub fn validate_inputs(
             continue;
         }
         match stat_input_raw(input, opts.follow_symlinks) {
+            Ok(_) if is_skipped_file(input, opts) => {
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(
+                    stderr,
+                    "rz: warning: skipping `{}`: it is the archive being written",
+                    crate::progress::escape_entry_name(input.as_str()),
+                );
+            }
             Ok(_) => valid.push(input.clone()),
             Err(source) if opts.ignore_failed_read => {
                 let mut stderr = std::io::stderr().lock();
@@ -502,7 +592,7 @@ pub fn validate_inputs(
 /// Extract matching tar entries to a writer (typically stdout), skipping
 /// directory entries.  Applies include/exclude filters and strip-components.
 pub fn extract_tar_to_writer<R: std::io::Read, W: std::io::Write>(
-    archive: &mut tar::Archive<R>,
+    mut archive: tar::Archive<R>,
     writer: &mut W,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
@@ -555,15 +645,25 @@ pub fn extract_tar_to_writer<R: std::io::Read, W: std::io::Write>(
         let written = std::io::copy(&mut entry, writer)?;
         opts.progress.inc(written);
     }
-    Ok(())
+    finish_stream(archive)
 }
 
 // ── Tar helpers ──────────────────────────────────────────────────────────────
 
+/// Read whatever follows the last entry of a tar archive.
+///
+/// Iteration stops at the zero blocks that end a tar, which leaves the
+/// compressed stream around it unfinished.  The checksum that covers the data
+/// comes after that point, and decoders verify it only when they get there.
+fn finish_stream<R: std::io::Read>(archive: tar::Archive<R>) -> Result<()> {
+    std::io::copy(&mut archive.into_inner(), &mut std::io::sink())?;
+    Ok(())
+}
+
 /// Fully decompress every entry in a tar archive to [`io::sink`], verifying
 /// data integrity beyond what header-only iteration (`list`) provides.
 pub fn verify_tar_entries<R: std::io::Read>(
-    archive: &mut tar::Archive<R>,
+    mut archive: tar::Archive<R>,
     progress: &dyn ProgressReport,
 ) -> Result<()> {
     for entry in archive.entries()? {
@@ -575,7 +675,7 @@ pub fn verify_tar_entries<R: std::io::Read>(
         let written = std::io::copy(&mut entry, &mut std::io::sink())?;
         progress.inc(written);
     }
-    Ok(())
+    finish_stream(archive)
 }
 
 /// Apply reproducibility overrides (mtime, uid, gid, mode) to a tar header.
@@ -616,79 +716,201 @@ fn metadata_mode(meta: &std::fs::Metadata) -> u32 {
     }
 }
 
-/// Append a single file to a tar builder, applying header overrides if set.
-fn append_file_entry<W: std::io::Write>(
+/// Append a single non-directory to a tar builder, applying header overrides if
+/// set.
+pub(crate) fn append_file_entry<W: std::io::Write>(
     builder: &mut tar::Builder<W>,
     fs_path: &Utf8Path,
     archive_name: &str,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
-    if has_header_overrides(opts) {
-        let meta = input_metadata(fs_path, opts.follow_symlinks)?;
-        let mut header = tar::Header::new_gnu();
-        header.set_metadata_in_mode(&meta, tar::HeaderMode::Deterministic);
-        header.set_mode(metadata_mode(&meta));
-
-        if opts.fixed_mtime.is_none() {
-            // Preserve original mtime if not explicitly overridden.
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            header.set_mtime(mtime);
-        }
-
-        apply_header_overrides(&mut header, opts);
-
-        let file_type = meta.file_type();
-        if file_type.is_symlink() {
-            // `set_metadata_in_mode` already leaves the header as
-            // `EntryType::symlink()` with size 0. Reading the target through
-            // `File::open` here would follow the link and stream the target's
-            // contents under this header instead of a link record, shifting
-            // every entry appended afterward and corrupting the archive.
-            //
-            // Pass the target straight through as raw bytes rather than
-            // validating UTF-8: `append_link` accepts any `AsRef<Path>` and
-            // handles non-UTF-8 targets (plus GNU long-link) the same way the
-            // no-override `append_path_with_name` path already does.
-            let target = fs_err::read_link(fs_path)?;
-            builder.append_link(&mut header, archive_name, target)?;
-        } else if file_type.is_file() {
-            header.set_size(meta.len());
-            let mut file = fs_err::File::open(fs_path)?;
-            builder.append_data(&mut header, archive_name, &mut file)?;
-        } else {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-                if file_type.is_socket() {
-                    return Err(Error::Io(std::io::Error::other(format!(
-                        "{fs_path}: socket can not be archived"
-                    ))));
-                }
-                if file_type.is_char_device() || file_type.is_block_device() {
-                    // `Deterministic` mode's `fill_from` always zeroes
-                    // devmajor/devminor, so restore them from the raw rdev
-                    // the same way tar's own `append_special` does.
-                    let dev_id = meta.rdev();
-                    let dev_major = ((dev_id >> 32) & 0xffff_f000) | ((dev_id >> 8) & 0x0000_0fff);
-                    let dev_minor = ((dev_id >> 12) & 0xffff_ff00) | (dev_id & 0x0000_00ff);
-                    header.set_device_major(dev_major as u32)?;
-                    header.set_device_minor(dev_minor as u32)?;
-                }
-            }
-            // Fifo/char/block device — no payload, entry type already set by
-            // `set_metadata_in_mode`.
-            builder.append_data(&mut header, archive_name, std::io::empty())?;
-        }
-    } else {
+    let meta = input_metadata(fs_path, opts.follow_symlinks)?;
+    let file_type = meta.file_type();
+    if file_type.is_file() {
+        return append_regular_file(builder, fs_path, archive_name, opts);
+    }
+    if !has_header_overrides(opts) {
         builder.append_path_with_name(fs_path, archive_name)?;
+        return Ok(());
+    }
+
+    let mut header = header_with_overrides(&meta, opts);
+    if file_type.is_symlink() {
+        // `set_metadata_in_mode` already leaves the header as
+        // `EntryType::symlink()` with size 0. Reading the target through
+        // `File::open` here would follow the link and stream the target's
+        // contents under this header instead of a link record, shifting
+        // every entry appended afterward and corrupting the archive.
+        //
+        // Pass the target straight through as raw bytes rather than
+        // validating UTF-8: `append_link` accepts any `AsRef<Path>` and
+        // handles non-UTF-8 targets (plus GNU long-link) the same way the
+        // no-override `append_path_with_name` path already does.
+        let target = fs_err::read_link(fs_path)?;
+        builder.append_link(&mut header, archive_name, target)?;
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        if file_type.is_socket() {
+            return Err(Error::Io(std::io::Error::other(format!(
+                "{fs_path}: socket can not be archived"
+            ))));
+        }
+        if file_type.is_char_device() || file_type.is_block_device() {
+            // `Deterministic` mode's `fill_from` always zeroes
+            // devmajor/devminor, so restore them from the raw rdev
+            // the same way tar's own `append_special` does.
+            let dev_id = meta.rdev();
+            let dev_major = ((dev_id >> 32) & 0xffff_f000) | ((dev_id >> 8) & 0x0000_0fff);
+            let dev_minor = ((dev_id >> 12) & 0xffff_ff00) | (dev_id & 0x0000_00ff);
+            header.set_device_major(dev_major as u32)?;
+            header.set_device_minor(dev_minor as u32)?;
+        }
+    }
+    // Fifo/char/block device — no payload, entry type already set by
+    // `set_metadata_in_mode`.
+    builder.append_data(&mut header, archive_name, std::io::empty())?;
+    Ok(())
+}
+
+/// Build a header from `meta` with the reproducibility overrides applied.
+fn header_with_overrides(meta: &std::fs::Metadata, opts: &CompressOpts<'_>) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata_in_mode(meta, tar::HeaderMode::Deterministic);
+    header.set_mode(metadata_mode(meta));
+    // `Deterministic` stamps a constant mtime.
+    header.set_mtime(u64::try_from(fs_mtime_secs(meta)).unwrap_or(0));
+    apply_header_overrides(&mut header, opts);
+    header
+}
+
+/// Append a regular file whose length may change while it is read.
+fn append_regular_file<W: std::io::Write>(
+    builder: &mut tar::Builder<W>,
+    fs_path: &Utf8Path,
+    archive_name: &str,
+    opts: &CompressOpts<'_>,
+) -> Result<()> {
+    let mut file = fs_err::File::open(fs_path)?;
+    let meta = file.metadata()?;
+    let size = meta.len();
+
+    let mut header = if has_header_overrides(opts) {
+        header_with_overrides(&meta, opts)
+    } else if has_holes(file.file())? {
+        // tar-rs writes these as GNU sparse entries.  It reads no more than
+        // each data region it found, so growth is harmless, but a region that
+        // comes up short leaves the entry shorter than its header says.
+        builder.append_file(archive_name, file.file_mut())?;
+        if file.metadata()?.len() < size {
+            return Err(Error::Io(std::io::Error::other(format!(
+                "{fs_path}: file shrank while being read"
+            ))));
+        }
+        return Ok(());
+    } else {
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(&meta);
+        header
+    };
+
+    header.set_size(size);
+    let mut data = ExactReader::new(&mut file, size);
+    builder.append_data(&mut header, archive_name, &mut data)?;
+    if let Some(problem) = data.length_mismatch()? {
+        warn(&format!(
+            "`{}` {problem}",
+            crate::progress::escape_entry_name(fs_path.as_str())
+        ));
     }
     Ok(())
+}
+
+/// Returns `true` when the file has a hole, and rewinds it.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+fn has_holes(mut file: &std::fs::File) -> std::io::Result<bool> {
+    use std::io::Seek;
+    use std::os::fd::AsRawFd;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use libc::lseek64 as lseek;
+    #[cfg(target_os = "freebsd")]
+    use libc::lseek;
+
+    // SAFETY: the descriptor is open for as long as `file` is borrowed.
+    let hole = unsafe { lseek(file.as_raw_fd(), 0, libc::SEEK_HOLE) };
+    file.rewind()?;
+    // The end of a file counts as a hole.  A negative result means that the
+    // file is empty or that the filesystem cannot tell.
+    Ok(u64::try_from(hole).is_ok_and(|hole| hole < file.metadata().map_or(0, |m| m.len())))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+fn has_holes(_file: &std::fs::File) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// Yields exactly `size` bytes: longer input is cut off and shorter input is
+/// filled up with zeros, which is what GNU tar does.
+struct ExactReader<R> {
+    inner: R,
+    remaining: u64,
+    padded: u64,
+}
+
+impl<R: std::io::Read> ExactReader<R> {
+    fn new(inner: R, size: u64) -> Self {
+        Self {
+            inner,
+            remaining: size,
+            padded: 0,
+        }
+    }
+
+    /// Describe how the input differed from the promised size.  Only meaningful
+    /// once everything has been read.
+    fn length_mismatch(mut self) -> std::io::Result<Option<String>> {
+        if self.padded > 0 {
+            return Ok(Some(format!(
+                "is {} bytes shorter than expected; filled up with zeros",
+                self.padded
+            )));
+        }
+        let more = read_prefix(&mut self.inner, 1)?;
+        Ok((!more.is_empty())
+            .then(|| "is longer than expected; only the first part was stored".to_owned()))
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for ExactReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let want = usize::try_from(self.remaining).map_or(buf.len(), |r| r.min(buf.len()));
+        let buf = &mut buf[..want];
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = match self.inner.read(buf)? {
+            0 => {
+                buf.fill(0);
+                self.padded += buf.len() as u64;
+                buf.len()
+            }
+            n => n,
+        };
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+/// Print a warning to stderr.
+fn warn(message: &str) {
+    use std::io::Write;
+
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "rz: warning: {message}");
 }
 
 /// Append a directory entry to a tar builder, applying header overrides if set.
@@ -700,21 +922,9 @@ fn append_dir_entry<W: std::io::Write>(
 ) -> Result<()> {
     if has_header_overrides(opts) {
         let meta = input_metadata(fs_path, opts.follow_symlinks)?;
-        let mut header = tar::Header::new_gnu();
-        header.set_metadata_in_mode(&meta, tar::HeaderMode::Deterministic);
+        let mut header = header_with_overrides(&meta, opts);
         header.set_entry_type(tar::EntryType::Directory);
         header.set_size(0);
-        header.set_mode(metadata_mode(&meta));
-        if opts.fixed_mtime.is_none() {
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            header.set_mtime(mtime);
-        }
-        apply_header_overrides(&mut header, opts);
         header.set_cksum();
         builder.append_data(&mut header, archive_name, std::io::empty())?;
     } else {
@@ -786,7 +996,7 @@ pub fn append_inputs<W: std::io::Write>(
 /// Collect entry metadata from a tar archive into a `Vec<Entry>`.
 /// Shared by every tar-based `list` function.
 pub fn list_tar_entries<R: std::io::Read>(
-    archive: &mut tar::Archive<R>,
+    mut archive: tar::Archive<R>,
 ) -> Result<Vec<crate::Entry>> {
     let mut entries = Vec::new();
     for entry in archive.entries()? {
@@ -810,6 +1020,7 @@ pub fn list_tar_entries<R: std::io::Read>(
             link_target,
         });
     }
+    finish_stream(archive)?;
     Ok(entries)
 }
 
@@ -864,7 +1075,9 @@ impl<R: std::io::Read> std::io::Read for CountingReader<R> {
     }
 }
 
-pub fn count_tar_entries<R: std::io::Read>(archive: &mut tar::Archive<R>) -> Result<(usize, u64)> {
+pub fn count_tar_entries<R: std::io::Read>(
+    mut archive: tar::Archive<R>,
+) -> Result<(usize, u64)> {
     let mut entry_count: usize = 0;
     let mut total_uncompressed: u64 = 0;
     for entry in archive.entries()? {
@@ -874,6 +1087,7 @@ pub fn count_tar_entries<R: std::io::Read>(archive: &mut tar::Archive<R>) -> Res
         total_uncompressed = total_uncompressed.saturating_add(entry.header().size()?);
         entry_count = entry_count.saturating_add(1);
     }
+    finish_stream(archive)?;
     Ok((entry_count, total_uncompressed))
 }
 
@@ -898,7 +1112,7 @@ fn process_umask() -> u32 {
 /// Extract entries from a tar archive, honouring exclude patterns and
 /// path-component stripping.  Reports progress per entry.
 pub fn unpack_tar_filtered<R: std::io::Read>(
-    archive: &mut tar::Archive<R>,
+    mut archive: tar::Archive<R>,
     output: &Utf8Path,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
@@ -909,7 +1123,7 @@ pub fn unpack_tar_filtered<R: std::io::Read>(
     archive.set_preserve_ownerships(opts.same_owner);
 
     let mut deferred_dirs: Vec<DeferredDir> = Vec::new();
-    let walked = unpack_tar_entries(archive, output, opts, &mut deferred_dirs);
+    let walked = unpack_tar_entries(&mut archive, output, opts, &mut deferred_dirs);
 
     // Children before parents (reverse path order), so a directory that ends
     // up read-only is locked down only after everything inside it — and its
@@ -933,7 +1147,7 @@ pub fn unpack_tar_filtered<R: std::io::Read>(
     walked?;
     match flush_err {
         Some(e) => Err(e),
-        None => Ok(()),
+        None => finish_stream(archive),
     }
 }
 
@@ -960,16 +1174,11 @@ fn unpack_tar_entries<R: std::io::Read>(
         // Reject entries that attempt path traversal.
         safe_entry_path(orig_path.as_str())?;
 
-        // Validate symlink/hardlink targets — the tar crate's unpack() will
-        // happily create a symlink to `../../etc/passwd`, which a follow-up
-        // entry can then be extracted through.
-        //
-        // The check runs on the raw path rather than requiring UTF-8: link
-        // targets are arbitrary bytes on unix, and a legitimate archive (GNU
-        // tar's, or rz's own raw-byte symlink entries) can carry a non-UTF-8
-        // target. Traversal only depends on path structure, not encoding.
+        // A hard link target names another entry, so it is held to the same
+        // rules as an entry path.  Symlinks are checked once their destination
+        // is known.
         let entry_type = entry.header().entry_type();
-        if matches!(entry_type, tar::EntryType::Symlink | tar::EntryType::Link)
+        if entry_type == tar::EntryType::Link
             && let Some(target) = entry.link_name()?
             && (target.is_absolute()
                 || target
@@ -1070,6 +1279,14 @@ fn unpack_tar_entries<R: std::io::Read>(
             unpack_hard_link(&entry, output, &dest, opts)?;
             written.insert(dest);
         } else {
+            // Targets are arbitrary bytes, and a legitimate archive can hold
+            // one that is not UTF-8.  A lossy conversion is enough for the
+            // check: it cannot add or remove a `/` or `..`.
+            if entry_type == tar::EntryType::Symlink
+                && let Some(target) = entry.link_name()?
+            {
+                check_symlink_on_disk(output, &dest, &target.to_string_lossy())?;
+            }
             entry.unpack(&dest)?;
             written.insert(dest);
         }
@@ -1131,8 +1348,9 @@ fn apply_deferred_dir(dir: &DeferredDir, opts: &DecompressOpts<'_>) -> Result<()
     if let Some(mtime) = dir.mtime {
         // Best-effort, like the file-side mtime restoration elsewhere: a
         // filesystem that refuses timestamps must not fail the extraction.
-        let ft = filetime::FileTime::from_unix_time(mtime as i64, 0);
-        let _ = filetime::set_file_times(dir.dest.as_std_path(), ft, ft);
+        if let Some(times) = file_times(mtime) {
+            let _ = fs_err::set_times(&dir.dest, times);
+        }
     }
     Ok(())
 }
@@ -1168,13 +1386,20 @@ fn unpack_hard_link<R: std::io::Read>(
         )))
     })?;
 
+    let source = output.join(resolved);
+    // Linking to a symlink puts the same relative target in another directory.
+    if fs_err::symlink_metadata(&source).is_ok_and(|m| m.is_symlink()) {
+        let target = fs_err::read_link(&source)?;
+        check_symlink_on_disk(output, dest, &target.to_string_lossy())?;
+    }
+
     // hard_link(2) refuses an existing destination, and unlike the symlink
     // branch tar-rs never retries.  Reaching here with `dest` present means the
     // overwrite guard already cleared us to replace it.
     if fs_err::symlink_metadata(dest).is_ok() {
         fs_err::remove_file(dest)?;
     }
-    fs_err::hard_link(output.join(resolved), dest)?;
+    fs_err::hard_link(source, dest)?;
     Ok(())
 }
 
@@ -1211,6 +1436,18 @@ fn fs_mtime_secs(meta: &std::fs::Metadata) -> i64 {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Access and modification times both set to `mtime` (unix seconds), or `None`
+/// when the platform cannot represent it.  Archive headers are untrusted, and
+/// plain `SystemTime` addition panics on overflow.
+pub fn file_times(mtime: u64) -> Option<std::fs::FileTimes> {
+    let time = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(mtime))?;
+    Some(
+        std::fs::FileTimes::new()
+            .set_accessed(time)
+            .set_modified(time),
+    )
 }
 
 /// Returns `true` when the file at `path` has an mtime >= the given unix
@@ -1293,7 +1530,7 @@ pub fn collect_compress_paths(
     for input in inputs {
         let meta = input_metadata(input, opts.follow_symlinks)?;
         let name = input_base_name(input)?;
-        if opts.excludes.is_match(&name) {
+        if opts.excludes.is_match(&name) || is_skipped_file(input, opts) {
             continue;
         }
         if meta.is_dir() {
@@ -1329,6 +1566,15 @@ mod tests {
     use camino::Utf8Path;
 
     use super::*;
+
+    // ── file_times ───────────────────────────────────────────────────────
+
+    #[test]
+    fn file_times_rejects_mtime_beyond_system_time() {
+        assert!(file_times(u64::MAX).is_none());
+        assert!(file_times(0).is_some());
+        assert!(file_times(1_700_000_000).is_some());
+    }
 
     // ── strip_components ─────────────────────────────────────────────────
 
@@ -1453,6 +1699,15 @@ mod tests {
     fn safe_link_target_rejects_parent_traversal() {
         assert!(safe_link_target("link", "../etc/passwd").is_err());
         assert!(safe_link_target("a/link", "../../etc").is_err());
+        assert!(safe_link_target("a/b/link", "c/../../x").is_err());
+        assert!(safe_link_target("./link", "../x").is_err());
+    }
+
+    #[test]
+    fn safe_link_target_accepts_parents_inside_the_root() {
+        assert!(safe_link_target(".bin/cli", "../pkg/cli.js").is_ok());
+        assert!(safe_link_target("a/b/link", "../../c").is_ok());
+        assert!(safe_link_target("a/link", "./../b").is_ok());
     }
 
     // ── should_extract ───────────────────────────────────────────────────

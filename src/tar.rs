@@ -4,28 +4,16 @@ use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::error::Result;
 use crate::filter;
+use crate::output::create_archive;
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 // ── Compress ──────────────────────────────────────────────────────────────────
 
 pub fn compress(inputs: &[Utf8PathBuf], output: &Utf8Path, opts: &CompressOpts<'_>) -> Result<()> {
-    let inputs = filter::validate_inputs(inputs, opts)?;
-
-    let file = fs_err::File::create(output)?;
-    let buf = BufWriter::new(file);
-    let mut builder = tar::Builder::new(buf);
-    builder.follow_symlinks(opts.follow_symlinks);
-
-    filter::append_inputs(&mut builder, &inputs, opts)?;
-
-    let buf = builder.into_inner()?;
-    let file = buf.into_inner().map_err(std::io::Error::other)?;
-    file.sync_all()?;
-
-    Ok(())
+    create_archive(inputs, output, opts, |file, inputs, opts| {
+        write_archive(inputs, file, opts)
+    })
 }
-
-// ── Compress to writer ───────────────────────────────────────────────────────
 
 pub fn compress_to_writer<W: std::io::Write>(
     inputs: &[Utf8PathBuf],
@@ -33,12 +21,17 @@ pub fn compress_to_writer<W: std::io::Write>(
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
     let inputs = filter::validate_inputs(inputs, opts)?;
+    write_archive(&inputs, writer, opts)
+}
 
-    let buf = std::io::BufWriter::new(writer);
-    let mut builder = tar::Builder::new(buf);
+fn write_archive<W: std::io::Write>(
+    inputs: &[Utf8PathBuf],
+    writer: W,
+    opts: &CompressOpts<'_>,
+) -> Result<()> {
+    let mut builder = tar::Builder::new(BufWriter::new(writer));
     builder.follow_symlinks(opts.follow_symlinks);
-
-    filter::append_inputs(&mut builder, &inputs, opts)?;
+    filter::append_inputs(&mut builder, inputs, opts)?;
 
     let buf = builder.into_inner()?;
     let mut writer = buf.into_inner().map_err(std::io::Error::from)?;
@@ -59,8 +52,8 @@ pub fn decompress_from_reader<R: std::io::Read>(
     output: &Utf8Path,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
-    let mut archive = tar::Archive::new(reader);
-    filter::unpack_tar_filtered(&mut archive, output, opts)
+    let archive = tar::Archive::new(reader);
+    filter::unpack_tar_filtered(archive, output, opts)
 }
 
 // ── Decompress to writer ─────────────────────────────────────────────────────
@@ -80,8 +73,8 @@ pub fn decompress_reader_to_writer<R: std::io::Read, W: std::io::Write>(
     writer: &mut W,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
-    let mut archive = tar::Archive::new(reader);
-    filter::extract_tar_to_writer(&mut archive, writer, opts)
+    let archive = tar::Archive::new(reader);
+    filter::extract_tar_to_writer(archive, writer, opts)
 }
 
 // ── Test ──────────────────────────────────────────────────────────────────────
@@ -89,8 +82,8 @@ pub fn decompress_reader_to_writer<R: std::io::Read, W: std::io::Write>(
 pub fn test(input: &Utf8Path, progress: &dyn crate::progress::ProgressReport) -> Result<()> {
     let file = fs_err::File::open(input)?;
     let buf = BufReader::new(file);
-    let mut archive = tar::Archive::new(buf);
-    filter::verify_tar_entries(&mut archive, progress)
+    let archive = tar::Archive::new(buf);
+    filter::verify_tar_entries(archive, progress)
 }
 
 // ── List ──────────────────────────────────────────────────────────────────────
@@ -98,14 +91,14 @@ pub fn test(input: &Utf8Path, progress: &dyn crate::progress::ProgressReport) ->
 pub fn list(input: &Utf8Path) -> Result<Vec<Entry>> {
     let file = fs_err::File::open(input)?;
     let buf = BufReader::new(file);
-    let mut archive = tar::Archive::new(buf);
-    filter::list_tar_entries(&mut archive)
+    let archive = tar::Archive::new(buf);
+    filter::list_tar_entries(archive)
 }
 
 /// List entries from an arbitrary reader (e.g. stdin).
 pub fn list_from_reader<R: std::io::Read>(reader: R) -> Result<Vec<Entry>> {
-    let mut archive = tar::Archive::new(reader);
-    filter::list_tar_entries(&mut archive)
+    let archive = tar::Archive::new(reader);
+    filter::list_tar_entries(archive)
 }
 
 /// Verify entries from an arbitrary reader (e.g. stdin).
@@ -113,8 +106,8 @@ pub fn test_from_reader<R: std::io::Read>(
     reader: R,
     progress: &dyn crate::progress::ProgressReport,
 ) -> Result<()> {
-    let mut archive = tar::Archive::new(reader);
-    filter::verify_tar_entries(&mut archive, progress)
+    let archive = tar::Archive::new(reader);
+    filter::verify_tar_entries(archive, progress)
 }
 
 // ── Info ──────────────────────────────────────────────────────────────────────
@@ -124,8 +117,8 @@ pub fn info(input: &Utf8Path) -> Result<ArchiveInfo> {
 
     let file = fs_err::File::open(input)?;
     let buf = BufReader::new(file);
-    let mut archive = tar::Archive::new(buf);
-    let (entry_count, total_uncompressed) = filter::count_tar_entries(&mut archive)?;
+    let archive = tar::Archive::new(buf);
+    let (entry_count, total_uncompressed) = filter::count_tar_entries(archive)?;
 
     Ok(ArchiveInfo {
         format: "tar",
@@ -143,8 +136,8 @@ pub fn info(input: &Utf8Path) -> Result<ArchiveInfo> {
 pub fn info_from_reader<R: std::io::Read>(reader: R) -> Result<ArchiveInfo> {
     let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let counting = filter::CountingReader::new(reader, std::sync::Arc::clone(&counter));
-    let mut archive = tar::Archive::new(counting);
-    let (entry_count, total_uncompressed) = filter::count_tar_entries(&mut archive)?;
+    let archive = tar::Archive::new(counting);
+    let (entry_count, total_uncompressed) = filter::count_tar_entries(archive)?;
 
     Ok(ArchiveInfo {
         format: "tar",

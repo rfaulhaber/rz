@@ -9,6 +9,7 @@ use rz_archive::error::{Error, Result};
 use rz_archive::filter;
 use rz_archive::format::{resolve_compress_format, resolve_input_format};
 use rz_archive::modify::{self, AppendMode};
+use rz_archive::output::FileId;
 use rz_archive::progress::{BarProgress, NoProgress, ProgressReport, VerboseReport};
 #[cfg(feature = "bzip2")]
 use rz_archive::tar_bz2;
@@ -359,6 +360,12 @@ fn run(cli: Cli) -> Result<()> {
                     older_than,
                     ignore_failed_read,
                     password: None,
+                    skip_files: output
+                        .as_deref()
+                        .filter(|_| !to_stdout)
+                        .and_then(FileId::of_path)
+                        .into_iter()
+                        .collect(),
                 };
                 let paths = filter::collect_compress_paths(&input, &dry_opts)?;
                 let mut stdout = std::io::stdout().lock();
@@ -423,6 +430,13 @@ fn run(cli: Cli) -> Result<()> {
                 older_than,
                 ignore_failed_read,
                 password,
+                // `rz compress . -o - > out.tar` creates `out.tar` in the
+                // directory being archived.
+                skip_files: to_stdout
+                    .then(FileId::of_stdout)
+                    .flatten()
+                    .into_iter()
+                    .collect(),
             };
 
             if to_stdout {
@@ -639,25 +653,13 @@ fn run(cli: Cli) -> Result<()> {
                 };
                 let mut stdout = std::io::stdout().lock();
                 for entry in &entries {
-                    // The real run rejects hostile shapes before any
-                    // filtering — raw-name traversal and absolute/`..` link
-                    // targets — so the preview must fail identically instead
-                    // of predicting paths.  (7z link targets live in the
-                    // solid stream and stay extraction-time-only.)
+                    // The real run rejects names that escape the output
+                    // directory before any filtering, and links that do once
+                    // their destination is known, so the preview must fail
+                    // identically instead of predicting paths.  (7z link
+                    // targets live in the solid stream and stay
+                    // extraction-time-only.)
                     filter::safe_entry_path(entry.path.as_str())?;
-                    if let Some(target) = &entry.link_target {
-                        let target_path = camino::Utf8Path::new(target);
-                        if target_path.is_absolute()
-                            || target_path
-                                .components()
-                                .any(|c| matches!(c, camino::Utf8Component::ParentDir))
-                        {
-                            return Err(Error::PathTraversal(format!(
-                                "{} -> {target}",
-                                entry.path
-                            )));
-                        }
-                    }
                     if !filter::should_extract(
                         entry.path.as_str(),
                         &dry_opts.includes,
@@ -672,6 +674,9 @@ fn run(cli: Cli) -> Result<()> {
                         continue;
                     }
                     if let Some(dest) = filter::resolve_entry_path(&entry.path, &dry_opts)? {
+                        if let Some(target) = &entry.link_target {
+                            filter::safe_link_target(dest.as_str(), target)?;
+                        }
                         // --one-top-level's whole effect is the derived
                         // destination directory; show it, or the preview is
                         // indistinguishable from a run without the flag.
@@ -1148,6 +1153,7 @@ fn run_append(
         older_than: None,
         ignore_failed_read: false,
         password: None,
+        skip_files: Vec::new(),
     };
     modify::append(&archive, fmt, &input, mode, &opts)?;
     progress.finish();
@@ -1351,21 +1357,24 @@ fn run_convert(
 /// tars (and tar-rs's extractor writes such entries back as mtime 1, so
 /// skipping would leave the drift in place).  For formats where 0 means
 /// "unrecorded" (7z without dates) the entry deterministically becomes epoch
-/// rather than the conversion wall-clock.  Entries missing on disk are
-/// skipped.  Symlinks get `set_symlink_file_times` so the link itself is
-/// stamped, not its target.  Setting a child's mtime does not touch its
-/// parent directory's, so ordering is irrelevant here.
+/// rather than the conversion wall-clock.  Entries missing on disk, or whose
+/// mtime the platform cannot represent, are skipped.  Symlinks get
+/// `set_times_nofollow` so the link itself is stamped, not its target.
+/// Setting a child's mtime does not touch its parent directory's, so ordering
+/// is irrelevant here.
 fn restore_entry_mtimes(tmp_dir: &Utf8Path, entries: &[rz_archive::Entry]) -> Result<()> {
     for entry in entries {
         let path = tmp_dir.join(entry.path.as_str().trim_end_matches('/'));
         let Ok(meta) = fs_err::symlink_metadata(&path) else {
             continue;
         };
-        let ft = filetime::FileTime::from_unix_time(entry.mtime as i64, 0);
+        let Some(times) = filter::file_times(entry.mtime) else {
+            continue;
+        };
         if meta.file_type().is_symlink() {
-            let _ = filetime::set_symlink_file_times(path.as_std_path(), ft, ft);
+            let _ = fs_err::set_times_nofollow(&path, times);
         } else {
-            filetime::set_file_times(path.as_std_path(), ft, ft)?;
+            fs_err::set_times(&path, times)?;
         }
     }
     Ok(())
