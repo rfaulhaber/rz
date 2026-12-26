@@ -89,7 +89,7 @@ fn zip_stores_mode_for_nested_files() -> TestResult {
     for i in 0..z.len() {
         let e = z.by_index(i)?;
         if let Some(mode) = e.unix_mode() {
-            seen.insert(e.name().to_owned(), mode & 0o777);
+            seen.insert(e.name()?.into_owned(), mode & 0o777);
         }
     }
     let nested = seen

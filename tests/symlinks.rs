@@ -362,7 +362,7 @@ fn zip_top_level_symlink_is_preserved() -> TestResult {
     let file = fs_err::File::open(&archive)?;
     let mut z = ::zip::ZipArchive::new(file)?;
     let entry = z.by_index(0)?;
-    assert_eq!(entry.name(), "link.txt");
+    assert_eq!(entry.name()?, "link.txt");
     assert!(entry.is_symlink(), "top-level symlink must be preserved");
     Ok(())
 }

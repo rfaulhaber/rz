@@ -49,8 +49,8 @@ fn last_colliding_fill(archive: &Utf8Path) -> Result<u8, Box<dyn std::error::Err
     let mut fill = None;
     for i in 0..zip.len() {
         let entry = zip.by_index_raw(i)?;
-        if entry.name().ends_with("/a.txt") {
-            fill = Some(if entry.name().contains("/d1/") {
+        if entry.name()?.ends_with("/a.txt") {
+            fill = Some(if entry.name()?.contains("/d1/") {
                 b'A'
             } else {
                 b'B'

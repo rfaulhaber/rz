@@ -43,7 +43,7 @@ thiserror = "2"
 time = { version = "0.3", features = ["parsing", "formatting", "macros"] }
 xz2 = { version = "0.1", optional = true }
 sevenz-rust2 = "0.20"
-zip = "8.5"
+zip = "9.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -21,9 +21,9 @@ use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 /// Not used for symlink entries: the `zip` crate sets their mode (`S_IFLNK`)
 /// itself, and overriding it would break symlink round-tripping.
 pub(crate) fn with_unix_mode<'k>(
-    options: zip::write::FileOptions<'k, ()>,
+    options: zip::write::FileOptions<'k, 'k, ()>,
     meta: &std::fs::Metadata,
-) -> zip::write::FileOptions<'k, ()> {
+) -> zip::write::FileOptions<'k, 'k, ()> {
     let options = match zip_datetime_from_meta(meta) {
         Some(dt) => options.last_modified_time(dt),
         None => options,
@@ -167,7 +167,7 @@ fn add_dir_walked<'k>(
     zip: &mut ZipWriter<std::io::BufWriter<fs_err::File>>,
     dir: &Utf8Path,
     prefix: &str,
-    options: zip::write::FileOptions<'k, ()>,
+    options: zip::write::FileOptions<'k, 'k, ()>,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
     filter::walk_dir(dir, prefix, opts, &mut |entry| {
@@ -215,7 +215,7 @@ pub(crate) fn write_symlink_entry<'k, W: io::Write + io::Seek>(
     zip: &mut ZipWriter<W>,
     link_path: &Utf8Path,
     archive_name: &str,
-    options: zip::write::FileOptions<'k, ()>,
+    options: zip::write::FileOptions<'k, 'k, ()>,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
     let target = fs_err::read_link(link_path)?;
@@ -470,7 +470,7 @@ fn plan_destinations(
         // Raw access: names and directory-ness come from the central directory,
         // so planning costs no decompression and needs no password.
         let entry = archive.by_index_raw(index)?;
-        let name = Utf8PathBuf::from(entry.name());
+        let name = Utf8PathBuf::from(entry.name()?.into_owned());
         let is_dir = entry.is_dir();
         let unix_mode = entry.unix_mode();
         drop(entry);
@@ -647,7 +647,7 @@ pub fn decompress_to_writer<W: std::io::Write>(
 
     for i in 0..archive.len() {
         let mut entry = open_zip_entry(&mut archive, i, opts.password.as_deref())?;
-        let name = Utf8PathBuf::from(entry.name());
+        let name = Utf8PathBuf::from(entry.name()?.into_owned());
 
         // Reject entries that attempt path traversal.
         filter::safe_entry_path(name.as_str())?;
@@ -703,7 +703,7 @@ pub fn test(
                 .as_mut()
                 .ok_or_else(|| Error::Io(io::Error::other("failed to open zip archive")))?;
             let mut entry = open_zip_entry(archive, i, password.as_deref())?;
-            let name = entry.name().to_owned();
+            let name = entry.name()?.into_owned();
             progress.set_entry(&name);
             let written = io::copy(&mut entry, &mut io::sink())?;
             progress.inc(written);
@@ -723,7 +723,7 @@ pub fn list(input: &Utf8Path) -> Result<Vec<Entry>> {
         let entry = archive.by_index_raw(i)?;
         let read_target = entry.is_symlink() && !entry.encrypted();
         let mut listed = Entry {
-            path: Utf8PathBuf::from(entry.name()),
+            path: Utf8PathBuf::from(entry.name()?.into_owned()),
             size: entry.size(),
             mtime: entry
                 .last_modified()
