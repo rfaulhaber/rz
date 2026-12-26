@@ -273,7 +273,7 @@ fn run_convert_fn(
 
     let output_path = match output {
         Some(p) => p,
-        None => derive_convert_output_test(&input, fmt_out, fmt_in),
+        None => fmt_in.converted_path(&input, fmt_out),
     };
 
     if !force && fs_err::metadata(&output_path).is_ok() {
@@ -326,34 +326,28 @@ fn resolve_convert_output_format_test(
     Err(rz_archive::error::Error::ConvertCannotInferOutputFormat)
 }
 
-fn derive_convert_output_test(
-    input: &camino::Utf8Path,
-    fmt_out: Format,
-    fmt_in: Format,
-) -> Utf8PathBuf {
-    let name = input.file_name().unwrap_or("archive");
-    let stem = {
-        let mut s = name;
-        for ext in fmt_in.recognized_extensions() {
-            if s.len() >= ext.len() && s[s.len() - ext.len()..].eq_ignore_ascii_case(ext) {
-                s = &s[..s.len() - ext.len()];
-                break;
-            }
-        }
-        if s.is_empty() { "archive" } else { s }
-    };
-    let new_name = format!("{stem}{}", fmt_out.extension());
-    match input.parent() {
-        Some(parent) if !parent.as_str().is_empty() => parent.join(new_name),
-        _ => Utf8PathBuf::from(new_name),
-    }
-}
-
 fn paths_canonically_equal_test(a: &camino::Utf8Path, b: &camino::Utf8Path) -> bool {
     let ca = a.canonicalize().ok();
     let cb = b.canonicalize().ok();
     match (ca, cb) {
         (Some(x), Some(y)) => x == y,
         _ => a == b,
+    }
+}
+
+/// Names are not cut at a fixed number of bytes, which can fall inside a
+/// character.
+#[test]
+fn converted_path_handles_non_ascii_names() {
+    for (input, expected) in [
+        ("日本語", "日本語.tar"),
+        ("dir/語", "dir/語.tar"),
+        ("日本語.TAR.GZ", "日本語.tar"),
+        ("日本語.tgz", "日本語.tar"),
+    ] {
+        assert_eq!(
+            Format::TarGz.converted_path(input.into(), Format::Tar),
+            expected
+        );
     }
 }

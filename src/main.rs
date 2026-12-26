@@ -1179,33 +1179,6 @@ fn resolve_convert_output_format(
     Err(Error::ConvertCannotInferOutputFormat)
 }
 
-/// Derive the output path when `--output` was omitted but `--to` was given.
-///
-/// Strips the input's extension(s) for `fmt_in` and appends `fmt_out`'s
-/// canonical extension.  The directory component of `input` is preserved so
-/// the output lands alongside the input.
-///
-/// Example: `/path/foo.tar.gz` + `--to tar-zst` → `/path/foo.tar.zst`
-fn derive_convert_output(input: &Utf8Path, fmt_out: Format, fmt_in: Format) -> Utf8PathBuf {
-    // We need to work on the file name, then re-join with the parent.
-    let name = input.file_name().unwrap_or("archive");
-    let stem = {
-        let mut s = name;
-        for ext in fmt_in.recognized_extensions() {
-            if s.len() >= ext.len() && s[s.len() - ext.len()..].eq_ignore_ascii_case(ext) {
-                s = &s[..s.len() - ext.len()];
-                break;
-            }
-        }
-        if s.is_empty() { "archive" } else { s }
-    };
-    let new_name = format!("{stem}{}", fmt_out.extension());
-    match input.parent() {
-        Some(parent) if !parent.as_str().is_empty() => parent.join(new_name),
-        _ => Utf8PathBuf::from(new_name),
-    }
-}
-
 /// Return `true` when two paths refer to the same filesystem object.
 ///
 /// Canonicalization is attempted on both sides; if either fails (e.g. the
@@ -1294,7 +1267,7 @@ fn run_convert(
 
     let output_path = match output {
         Some(p) => p,
-        None => derive_convert_output(&input, fmt_out, fmt_in),
+        None => fmt_in.converted_path(&input, fmt_out),
     };
 
     if !force && fs_err::metadata(&output_path).is_ok() {

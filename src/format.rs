@@ -158,6 +158,15 @@ impl Format {
         }
     }
 
+    /// Where converting the archive `input` from this format to `to` puts the
+    /// result by default: beside `input`, with the extension replaced.
+    ///
+    /// Example: `/path/foo.tar.gz` converted to tar.zst → `/path/foo.tar.zst`
+    pub fn converted_path(&self, input: &Utf8Path, to: Self) -> Utf8PathBuf {
+        let stem = self.derive_output_dir(input);
+        input.with_file_name(format!("{stem}{}", to.extension()))
+    }
+
     /// Derive a default output path from the first input and the format's extension.
     ///
     /// Degenerate inputs (`/`, `.`, `..`, empty, paths ending in `..`) have no
