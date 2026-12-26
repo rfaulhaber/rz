@@ -377,14 +377,23 @@ fn extract_symlink_entry(
 // ── Decompress ────────────────────────────────────────────────────────────────
 
 pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>) -> Result<()> {
-    let (groups, dir_modes, shared_metadata) = {
-        let file = fs_err::File::open(input)?;
-        let mut archive = ZipArchive::new(file)?;
-        let metadata = archive.metadata();
-        let (groups, dir_modes) = plan_destinations(&mut archive, opts)?;
-        (groups, dir_modes, metadata)
-    };
+    let mut archive = ZipArchive::new(fs_err::File::open(input)?)?;
+    let shared_metadata = archive.metadata();
+    let (groups, dir_modes) = plan_destinations(&mut archive, opts)?;
+    drop(archive);
 
+    let extracted = extract_groups(input, groups, shared_metadata, output, opts);
+    let restored = filter::restore_dir_modes(dir_modes, output, opts);
+    extracted.and(restored)
+}
+
+fn extract_groups(
+    input: &Utf8Path,
+    groups: Vec<DestGroup>,
+    shared_metadata: std::sync::Arc<zip::read::ZipArchiveMetadata>,
+    output: &Utf8Path,
+    opts: &DecompressOpts<'_>,
+) -> Result<()> {
     // A *file* destined for `x` alongside any entry destined for `x/…`
     // cannot both succeed — either the parent create_dir_all or the file
     // create must fail.  The parallel plan puts the two paths in different
@@ -413,7 +422,7 @@ pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>
                 opts.password.as_deref(),
             )?;
         }
-        return restore_dir_modes(dir_modes, output, opts);
+        return Ok(());
     }
 
     let password = opts.password.clone();
@@ -439,46 +448,7 @@ pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>
             }
             Ok(())
         },
-    )?;
-    restore_dir_modes(dir_modes, output, opts)
-}
-
-/// Directory destinations paired with their archive mode word, collected
-/// during planning and applied after extraction.
-type DirModes = Vec<(Utf8PathBuf, u32)>;
-
-/// Apply recorded directory modes after extraction, children first, under
-/// `-P` — the deferral the tar and 7z paths already do.  Directory entries
-/// used to return from `extract_entry` before any permission handling, so a
-/// 0700 directory in a zip came out at the umask default.
-fn restore_dir_modes(
-    dir_modes: DirModes,
-    output: &Utf8Path,
-    opts: &DecompressOpts<'_>,
-) -> Result<()> {
-    if !opts.preserve_permissions {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut dirs = dir_modes;
-        dirs.sort_by(|a, b| b.0.as_str().cmp(a.0.as_str()));
-        for (dest, mode) in dirs {
-            let path = output.join(dest);
-            // Skip anything that is no longer a real directory — chmod
-            // follows symlinks.
-            if !fs_err::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
-                continue;
-            }
-            fs_err::set_permissions(&path, std::fs::Permissions::from_mode(mode & 0o7777))?;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (dir_modes, output);
-    }
-    Ok(())
+    )
 }
 
 /// One planned destination: the archive indices writing to it, and whether
@@ -526,18 +496,18 @@ fn has_ancestor_conflict(groups: &[DestGroup]) -> bool {
 fn plan_destinations(
     archive: &mut ZipArchive<fs_err::File>,
     opts: &DecompressOpts<'_>,
-) -> Result<(Vec<DestGroup>, DirModes)> {
+) -> Result<(Vec<DestGroup>, filter::DirModes)> {
     let mut groups: BTreeMap<Utf8PathBuf, (Vec<usize>, bool, bool)> = BTreeMap::new();
     // Directory modes for the post-extraction restore pass — the mode word
     // comes from the central directory, so collecting it here is free.
-    let mut dir_modes = DirModes::new();
+    let mut dir_modes = filter::DirModes::new();
     for index in 0..archive.len() {
         // Raw access: names and directory-ness come from the central directory,
         // so planning costs no decompression and needs no password.
         let entry = archive.by_index_raw(index)?;
         let name = Utf8PathBuf::from(entry.name()?.into_owned());
         let is_dir = entry.is_dir();
-        let unix_mode = entry.unix_mode();
+        let unix_mode = recorded_mode(&entry);
         drop(entry);
 
         if let Some(dest) = resolve_destination(&name, is_dir, opts)? {
@@ -672,24 +642,10 @@ fn extract_entry(
         opts.progress.set_entry(dest_path.as_str());
         opts.progress.inc(written);
     } else {
-        let unix_mode = entry.unix_mode();
-        // If overwriting an existing symlink, remove it first so the new file
-        // replaces the link rather than the link's target.  Re-stat instead
-        // of reusing `existed`: the backup branch renames the original away.
-        if fs_err::symlink_metadata(&out_path)
-            .is_ok_and(|m| m.file_type().is_symlink())
-        {
-            fs_err::remove_file(&out_path)?;
-        }
-        let mut out_file = fs_err::File::create(&out_path)?;
+        let mode = recorded_mode(&entry);
+        let mut out_file = filter::create_extracted_file(&out_path, mode)?;
         let written = io::copy(&mut entry, &mut out_file)?;
-        #[cfg(unix)]
-        if opts.preserve_permissions
-            && let Some(mode) = unix_mode
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs_err::set_permissions(&out_path, std::fs::Permissions::from_mode(mode & 0o7777))?;
-        }
+        filter::preserve_file_mode(&out_file, mode, opts)?;
         opts.progress.set_entry(dest_path.as_str());
         opts.progress.inc(written);
     }
@@ -865,6 +821,12 @@ fn open_zip_entry<'a>(
         }
         Ok(archive.by_index(index)?)
     }
+}
+
+/// The Unix mode a zip entry records.  Some tools mark an entry as Unix but
+/// fill in only its DOS attributes, which reads as a mode of 0.
+fn recorded_mode<R: io::Read>(entry: &zip::read::ZipFile<'_, R>) -> Option<u32> {
+    entry.unix_mode().filter(|mode| *mode != 0)
 }
 
 /// The modification time stored for a zip entry.

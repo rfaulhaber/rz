@@ -148,7 +148,7 @@ rz decompress mydir.tar.gz -j
 rz decompress mydir.tar.gz --backup
 rz decompress mydir.tar.gz --suffix .orig
 
-# Restore original file permissions from archive metadata
+# Restore permissions exactly as recorded (by default the umask applies)
 rz decompress mydir.tar.gz -P
 
 # Dry run: show what would be extracted without writing to disk
@@ -280,6 +280,8 @@ echo "mypassword" | rz decompress secret.zip --password-stdin
 echo "mypassword" | rz compress secret.txt -o secret.7z --password-stdin
 echo "mypassword" | rz decompress secret.7z -o ./out --password-stdin
 ```
+
+`append` and `update` refuse a ZIP archive that has encrypted entries, because they would store the new files unencrypted.
 
 Tar-based formats (`tar`, `tar.gz`, `tar.zst`, `tar.xz`, `tar.bz2`) do not
 support encryption — `rz` will reject the password flags up front with a clear

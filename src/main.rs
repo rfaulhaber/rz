@@ -1305,12 +1305,70 @@ fn run_convert(
         return Err(Error::ConvertSamePath(output_path));
     }
 
-    // Extract input into a temporary directory, then re-compress from there.
     let tmp = tempfile::tempdir()?;
     let tmp_dir = Utf8Path::from_path(tmp.path())
         .ok_or_else(|| Error::InvalidUtf8Path(tmp.path().display().to_string()))?
         .to_owned();
+    let converted = convert_through(&tmp_dir, fmt_in, &input, fmt_out, &output_path, level);
+    let deleted = delete_extracted_tree(tmp, &tmp_dir);
+    match (converted, deleted) {
+        (Err(e), Err(leftovers)) => {
+            filter::warn(&leftovers.to_string());
+            Err(e)
+        }
+        (converted, deleted) => converted.and(deleted),
+    }
+}
 
+/// Delete the tree `convert` extracted into `tmp`, whose path is `tmp_dir`.
+///
+/// Dropping a `TempDir` ignores errors, and an archive with a read-only
+/// directory is enough to cause one, which would leave a copy of the archive's
+/// contents behind.
+fn delete_extracted_tree(tmp: tempfile::TempDir, tmp_dir: &Utf8Path) -> Result<()> {
+    // Whatever cannot be unlocked makes the deletion fail, and that is the
+    // error to report.
+    #[cfg(unix)]
+    let _ = make_dirs_writable(tmp_dir);
+    tmp.close().map_err(|source| Error::ConvertLeftovers {
+        path: tmp_dir.to_owned(),
+        source,
+    })
+}
+
+/// Give the owner full access to `root` and every directory below it, without
+/// following symlinks.
+#[cfg(unix)]
+fn make_dirs_writable(root: &Utf8Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        let mut permissions = fs_err::symlink_metadata(&dir)?.permissions();
+        permissions.set_mode(permissions.mode() | 0o700);
+        fs_err::set_permissions(&dir, permissions)?;
+        for entry in fs_err::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                let path = Utf8PathBuf::try_from(entry.path())
+                    .map_err(|e| Error::InvalidUtf8Path(e.into_path_buf().display().to_string()))?;
+                pending.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extract `input` into the empty directory `tmp_dir` and compress the result to
+/// `output_path`.
+fn convert_through(
+    tmp_dir: &Utf8Path,
+    fmt_in: Format,
+    input: &Utf8Path,
+    fmt_out: Format,
+    output_path: &Utf8Path,
+    level: Option<u32>,
+) -> Result<()> {
     // Convert is a fidelity-preserving re-encode, not a user-facing extract:
     // the tempdir is the only carrier for entry metadata, so anything not
     // preserved here is silently lost from the output archive.  Hence
@@ -1325,19 +1383,19 @@ fn run_convert(
             globset::GlobSet::empty(),
         )
     };
-    dispatch_decompress(fmt_in, &input, &tmp_dir, &dec_opts)?;
+    dispatch_decompress(fmt_in, input, tmp_dir, &dec_opts)?;
 
     // Same story for mtimes: tar restores file mtimes but nothing restores
     // directory mtimes (writing the children bumps them again), and zip
     // extraction restores no mtimes at all — so entries of a supposedly
     // format-only conversion got stamped with the conversion time.  Re-apply
     // what the source archive itself records.
-    restore_entry_mtimes(&tmp_dir, &dispatch_list(fmt_in, &input)?)?;
+    restore_entry_mtimes(tmp_dir, &dispatch_list(fmt_in, input)?)?;
 
     // Compress from the children of tmp_dir so the archive entries are named
     // after the original archive's top-level entries, not the tempdir itself.
     let mut children: Vec<Utf8PathBuf> = Vec::new();
-    for entry in fs_err::read_dir(&tmp_dir)? {
+    for entry in fs_err::read_dir(tmp_dir)? {
         let entry = entry?;
         let p = entry.path();
         let utf8 = Utf8PathBuf::try_from(p)
@@ -1346,9 +1404,7 @@ fn run_convert(
     }
 
     let comp_opts = CompressOpts::new(level, globset::GlobSet::empty());
-    dispatch_compress(fmt_out, &children, &output_path, &comp_opts)?;
-
-    Ok(())
+    dispatch_compress(fmt_out, &children, output_path, &comp_opts)
 }
 
 /// Stamp source-archive mtimes onto the extracted tempdir tree.
@@ -1475,4 +1531,31 @@ fn print_formats(json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn reports_extracted_files_that_cannot_be_deleted() -> std::io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let tmp = tempfile::tempdir_in(parent.path())?;
+        let path = Utf8PathBuf::try_from(tmp.path().to_owned())
+            .map_err(camino::FromPathBufError::into_io_error)?;
+        let set_parent_mode = |mode| {
+            fs_err::set_permissions(parent.path(), std::fs::Permissions::from_mode(mode))
+        };
+
+        set_parent_mode(0o555)?;
+        let result = delete_extracted_tree(tmp, &path);
+        set_parent_mode(0o755)?;
+
+        assert!(
+            matches!(&result, Err(Error::ConvertLeftovers { path: p, .. }) if *p == path),
+            "got {result:?}",
+        );
+        Ok(())
+    }
 }

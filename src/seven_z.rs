@@ -228,14 +228,17 @@ pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>
     // through `io::Error` would relabel every failure as an I/O error, so the
     // real error is parked here and rethrown once the walk unwinds.
     let parked: RefCell<Option<Error>> = RefCell::new(None);
-    let deferred_dirs: RefCell<Vec<(Utf8PathBuf, u32)>> = RefCell::new(Vec::new());
 
     fs_err::create_dir_all(output)?;
+    let mut archive = ArchiveReader::new(file, password)?;
+    // Collected before the walk because it visits directories last, so one that
+    // fails would not get to them.
+    let dir_modes = plan_dir_modes(archive.archive(), opts)?;
     // The crate's `decompress_*` helpers refuse any entry whose name leads to an
     // existing symlink, before the overwrite options get a say.  Names and
     // links are checked in `extract_entry` instead.
-    let walked = ArchiveReader::new(file, password)?.for_each_entries(|entry, reader| {
-        match extract_entry(entry, reader, output, opts, &deferred_dirs) {
+    let walked = archive.for_each_entries(|entry, reader| {
+        match extract_entry(entry, reader, output, opts) {
             Ok(keep_walking) => Ok(keep_walking),
             Err(e) => {
                 let msg = e.to_string();
@@ -248,32 +251,61 @@ pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>
         }
     });
 
+    let restored = crate::filter::restore_dir_modes(dir_modes, output, opts);
     if let Some(e) = parked.into_inner() {
         return Err(e);
     }
     walked?;
+    restored
+}
 
-    // Directory modes recorded under -P are applied children-first after the
-    // walk, so a read-only directory entry can't block extraction of its own
-    // contents — the same deferral the tar path uses.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut dirs = deferred_dirs.into_inner();
-        dirs.sort_by(|a, b| b.0.as_str().cmp(a.0.as_str()));
-        for (path, mode) in dirs {
-            fs_err::set_permissions(&path, std::fs::Permissions::from_mode(mode & 0o7777))?;
+/// Resolve where every directory entry goes, with the mode it records.
+fn plan_dir_modes(
+    archive: &sevenz_rust2::Archive,
+    opts: &DecompressOpts<'_>,
+) -> Result<crate::filter::DirModes> {
+    let mut dir_modes = crate::filter::DirModes::new();
+    for entry in archive.files.iter().filter(|entry| entry.is_directory) {
+        if let Some(mode) = entry_unix_mode(entry)
+            && mode & 0xF000 == 0o040000
+            && let Some(dest) = resolve_destination(entry, opts)?
+        {
+            dir_modes.push((dest, mode));
         }
     }
-    #[cfg(not(unix))]
-    drop(deferred_dirs);
-    Ok(())
+    Ok(dir_modes)
+}
+
+/// Run an entry's name through the filter and rewrite chain, yielding its
+/// destination relative to the output directory, or `None` when the entry is
+/// filtered out.
+///
+/// sevenz-rust2 passes entry names on exactly as the archive has them, so this
+/// is where they are checked.
+fn resolve_destination(
+    entry: &ArchiveEntry,
+    opts: &DecompressOpts<'_>,
+) -> Result<Option<Utf8PathBuf>> {
+    crate::filter::safe_entry_path(&entry.name)?;
+
+    if !crate::filter::should_extract(&entry.name, &opts.includes, &opts.excludes) {
+        return Ok(None);
+    }
+
+    let base_name = if opts.no_directory {
+        match Utf8Path::new(&entry.name).file_name() {
+            Some(name) if !entry.is_directory => Utf8PathBuf::from(name),
+            _ => return Ok(None),
+        }
+    } else {
+        Utf8PathBuf::from(&entry.name)
+    };
+
+    let dest = crate::filter::apply_path_rewrites(base_name, &opts.renames, opts.prefix.as_deref())?;
+    Ok((!dest.as_str().is_empty()).then_some(dest))
 }
 
 /// Resolve one 7z entry against the output root and write it out.
-///
-/// sevenz-rust2 passes entry names on exactly as the archive has them, so this
-/// is where they are checked, rewritten and resolved against `output`.
 ///
 /// The returned bool tells sevenz-rust2 the entry is fully handled; a skipped
 /// entry still counts as handled, so this is always `true`.
@@ -282,43 +314,14 @@ fn extract_entry(
     reader: &mut dyn std::io::Read,
     output: &Utf8Path,
     opts: &DecompressOpts<'_>,
-    deferred_dirs: &RefCell<Vec<(Utf8PathBuf, u32)>>,
 ) -> Result<bool> {
-    crate::filter::safe_entry_path(&entry.name)?;
-
-    if !crate::filter::should_extract(&entry.name, &opts.includes, &opts.excludes) {
+    let Some(dest_path) = resolve_destination(entry, opts)? else {
         return skip_entry(reader);
-    }
-    if opts.no_directory && entry.is_directory {
-        return skip_entry(reader);
-    }
-
-    let base_name = if opts.no_directory {
-        match Utf8Path::new(&entry.name).file_name() {
-            Some(name) => Utf8PathBuf::from(name),
-            None => return skip_entry(reader),
-        }
-    } else {
-        Utf8PathBuf::from(&entry.name)
     };
-
-    let dest_path =
-        match crate::filter::apply_path_rewrites(base_name, &opts.renames, opts.prefix.as_deref())?
-        {
-            p if p.as_str().is_empty() => return skip_entry(reader),
-            p => p,
-        };
-
     let out_path = output.join(&dest_path);
 
     if entry.is_directory {
         fs_err::create_dir_all(&out_path)?;
-        if opts.preserve_permissions
-            && let Some(mode) = entry_unix_mode(entry)
-            && mode & 0xF000 == 0o040000
-        {
-            deferred_dirs.borrow_mut().push((out_path, mode));
-        }
         return Ok(true);
     }
 
@@ -346,28 +349,14 @@ fn extract_entry(
         return extract_symlink_entry(reader, output, &dest_path, opts);
     }
 
-    // If overwriting an existing symlink, remove it first so the new file
-    // replaces the link rather than the link's target.  Re-stat instead of
-    // reusing `existed`: the backup branch renames the original away.
-    if fs_err::symlink_metadata(&out_path)
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        fs_err::remove_file(&out_path)?;
-    }
-    let mut out_file = fs_err::File::create(&out_path)?;
+    // Only S_IFREG modes count: an attribute word forged as exactly 0x8000
+    // (unix marker, no type bits) decodes to mode 0, and applying it would
+    // leave the extracted file at 0o000.
+    let mode = entry_unix_mode(entry).filter(|mode| mode & 0xF000 == 0o100000);
+    let mut out_file = crate::filter::create_extracted_file(&out_path, mode)?;
     let written = std::io::copy(reader, &mut out_file)?;
     restore_mtime(&out_file, entry);
-    // Only S_IFREG modes get chmod'd: an attribute word forged as exactly
-    // 0x8000 (unix marker, no type bits) decodes to mode 0, and applying it
-    // would leave the extracted file at 0o000.
-    #[cfg(unix)]
-    if opts.preserve_permissions
-        && let Some(mode) = entry_unix_mode(entry)
-        && mode & 0xF000 == 0o100000
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs_err::set_permissions(&out_path, std::fs::Permissions::from_mode(mode & 0o7777))?;
-    }
+    crate::filter::preserve_file_mode(&out_file, mode, opts)?;
     opts.progress.set_entry(dest_path.as_str());
     opts.progress.inc(written);
     Ok(true)

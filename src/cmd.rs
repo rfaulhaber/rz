@@ -223,7 +223,7 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["force", "no_overwrite", "keep_newer"])]
         suffix: Option<String>,
 
-        /// Restore original file permissions from archive metadata
+        /// Restore permissions exactly as recorded, ignoring the umask
         #[arg(short = 'P', long)]
         preserve_permissions: bool,
 
@@ -368,7 +368,7 @@ pub enum Command {
     /// Uncompressed tar and zip support in-place append (fast).  Compressed
     /// tar formats (tar.gz, tar.zst, tar.xz, tar.bz2) are rewritten to a new
     /// file under the same path, since their compression layer cannot be
-    /// patched in place.  7z is not supported.
+    /// patched in place.  7z and encrypted zip archives are not supported.
     #[command(alias = "r")]
     Append {
         /// Existing archive

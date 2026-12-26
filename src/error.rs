@@ -102,6 +102,13 @@ pub enum Error {
     #[error("convert: input and output resolve to the same path: {0}")]
     ConvertSamePath(Utf8PathBuf),
 
+    #[error("convert: cannot delete the extracted files in `{path}`: {source}")]
+    ConvertLeftovers {
+        path: Utf8PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     #[error("convert: cannot infer output format; specify --to or --output with an extension")]
     ConvertCannotInferOutputFormat,
 
@@ -110,6 +117,12 @@ pub enum Error {
 
     #[error("archive is encrypted; provide --password-stdin, --password-file, or --password")]
     PasswordRequired,
+
+    #[error(
+        "`{0}` has encrypted entries, and the new files would be stored unencrypted; \
+         extract it and compress everything again with a password"
+    )]
+    AppendToEncrypted(Utf8PathBuf),
 
     #[error("password is empty")]
     EmptyPassword,

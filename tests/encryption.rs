@@ -260,3 +260,39 @@ fn cli_password_args_mutually_exclusive() {
     let result = Cli::try_parse_from(["rz_archive", "compress", "--password", "pw", "file"]);
     assert!(result.is_ok(), "expected --password alone to parse fine");
 }
+
+// ── append / update ───────────────────────────────────────────────────────────
+
+/// Neither command takes a password, so writing to an encrypted archive would
+/// store the new files in the clear beside the protected ones.
+#[test]
+fn append_and_update_refuse_an_encrypted_zip() -> TestResult {
+    use rz_archive::cmd::Format;
+    use rz_archive::modify::{self, AppendMode};
+
+    let (_guard, tmp) = temp_utf8_dir()?;
+    let secret = tmp.join("secret.txt");
+    fs_err::write(&secret, "secret")?;
+    let added = tmp.join("added.txt");
+    fs_err::write(&added, "also secret")?;
+
+    let archive = tmp.join("a.zip");
+    rz_archive::zip::compress(&[secret], &archive, &compress_opts_with_password("pw"))?;
+    let before = fs_err::read(&archive)?;
+
+    for mode in [AppendMode::Append, AppendMode::Update] {
+        let result = modify::append(
+            &archive,
+            Format::Zip,
+            std::slice::from_ref(&added),
+            mode,
+            &CompressOpts::new(None, GlobSet::empty()),
+        );
+        assert!(
+            matches!(result, Err(Error::AppendToEncrypted(ref p)) if *p == archive),
+            "got {result:?}",
+        );
+        assert_eq!(fs_err::read(&archive)?, before, "archive was modified");
+    }
+    Ok(())
+}
