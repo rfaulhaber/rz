@@ -41,19 +41,24 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned to a commit on master, because commits that are only on the
+      # `stable` branch are eventually deleted.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}
 
       - name: Install cross
         if: matrix.use-cross
-        uses: taiki-e/install-action@cross
+        uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cross
 
       - name: Build (cross)
         if: matrix.use-cross
@@ -76,7 +81,7 @@ jobs:
           cd target/${{ matrix.target }}/release && 7z a ../../../${{ matrix.name }}.zip rz.exe
           echo "ASSET=${{ matrix.name }}.zip" >> "$GITHUB_ENV"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.name }}
           path: ${{ env.ASSET }}
@@ -87,10 +92,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           merge-multiple: true
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: rz-*
