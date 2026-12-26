@@ -7,35 +7,16 @@ use camino::{Utf8Path, Utf8PathBuf};
 use crate::error::Result;
 use crate::filter;
 use crate::member_reader::BzReader;
+use crate::output::create_archive;
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 // ── Compress ──────────────────────────────────────────────────────────────────
 
 pub fn compress(inputs: &[Utf8PathBuf], output: &Utf8Path, opts: &CompressOpts<'_>) -> Result<()> {
-    let inputs = filter::validate_inputs(inputs, opts)?;
-    let compression = match opts.level {
-        Some(l) => Compression::try_new(l)
-            .ok_or_else(|| std::io::Error::other("bzip2 compression level must be 1..=9"))?,
-        None => Compression::default(),
-    };
-    let file = fs_err::File::create(output)?;
-    let buf = BufWriter::new(file);
-    let bz = BzEncoder::new(buf, compression);
-    let mut builder = tar::Builder::new(bz);
-    builder.follow_symlinks(opts.follow_symlinks);
-
-    filter::append_inputs(&mut builder, &inputs, opts)?;
-
-    // Explicit finalization: Builder → BzEncoder → BufWriter → File
-    let bz = builder.into_inner()?;
-    let buf = bz.finish()?;
-    let file = buf.into_inner().map_err(std::io::Error::other)?;
-    file.sync_all()?;
-
-    Ok(())
+    create_archive(inputs, output, opts, |file, inputs, opts| {
+        write_archive(inputs, file, opts)
+    })
 }
-
-// ── Compress to writer ───────────────────────────────────────────────────────
 
 pub fn compress_to_writer<W: std::io::Write>(
     inputs: &[Utf8PathBuf],
@@ -43,20 +24,25 @@ pub fn compress_to_writer<W: std::io::Write>(
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
     let inputs = filter::validate_inputs(inputs, opts)?;
+    write_archive(&inputs, writer, opts)
+}
+
+fn write_archive<W: std::io::Write>(
+    inputs: &[Utf8PathBuf],
+    writer: W,
+    opts: &CompressOpts<'_>,
+) -> Result<()> {
     let compression = match opts.level {
         Some(l) => Compression::try_new(l)
             .ok_or_else(|| std::io::Error::other("bzip2 compression level must be 1..=9"))?,
         None => Compression::default(),
     };
-    let buf = BufWriter::new(writer);
-    let bz = BzEncoder::new(buf, compression);
-    let mut builder = tar::Builder::new(bz);
+    let mut builder = tar::Builder::new(BzEncoder::new(BufWriter::new(writer), compression));
     builder.follow_symlinks(opts.follow_symlinks);
+    filter::append_inputs(&mut builder, inputs, opts)?;
 
-    filter::append_inputs(&mut builder, &inputs, opts)?;
-
-    let bz = builder.into_inner()?;
-    let buf = bz.finish()?;
+    // Explicit finalization: Builder → BzEncoder → BufWriter → writer
+    let buf = builder.into_inner()?.finish()?;
     let mut writer = buf.into_inner().map_err(std::io::Error::from)?;
     writer.flush()?;
     Ok(())

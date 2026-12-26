@@ -9,6 +9,7 @@ use rz_archive::error::{Error, Result};
 use rz_archive::filter;
 use rz_archive::format::{resolve_compress_format, resolve_input_format};
 use rz_archive::modify::{self, AppendMode};
+use rz_archive::output::FileId;
 use rz_archive::progress::{BarProgress, NoProgress, ProgressReport, VerboseReport};
 #[cfg(feature = "bzip2")]
 use rz_archive::tar_bz2;
@@ -359,6 +360,12 @@ fn run(cli: Cli) -> Result<()> {
                     older_than,
                     ignore_failed_read,
                     password: None,
+                    skip_files: output
+                        .as_deref()
+                        .filter(|_| !to_stdout)
+                        .and_then(FileId::of_path)
+                        .into_iter()
+                        .collect(),
                 };
                 let paths = filter::collect_compress_paths(&input, &dry_opts)?;
                 let mut stdout = std::io::stdout().lock();
@@ -423,6 +430,13 @@ fn run(cli: Cli) -> Result<()> {
                 older_than,
                 ignore_failed_read,
                 password,
+                // `rz compress . -o - > out.tar` creates `out.tar` in the
+                // directory being archived.
+                skip_files: to_stdout
+                    .then(FileId::of_stdout)
+                    .flatten()
+                    .into_iter()
+                    .collect(),
             };
 
             if to_stdout {
@@ -1148,6 +1162,7 @@ fn run_append(
         older_than: None,
         ignore_failed_read: false,
         password: None,
+        skip_files: Vec::new(),
     };
     modify::append(&archive, fmt, &input, mode, &opts)?;
     progress.finish();

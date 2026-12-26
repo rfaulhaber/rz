@@ -9,10 +9,10 @@
 //! | zip           | read-rewrite (`ZipWriter` cannot re-add an archived name) | read-rewrite |
 //! | 7z            | unsupported — `sevenz-rust2` does not expose write-into-existing |
 //!
-//! All read-rewrite paths write to `<archive>.tmp.rzappend` in the same
-//! directory and atomically rename on success, so a partial write never
-//! truncates the user's archive.  The in-place tar path cannot use a rename,
-//! so it rolls the file back to its pre-append length instead.
+//! All read-rewrite paths go through [`OutputFile`], which renames a finished
+//! archive over the original, so a partial write never truncates the user's
+//! archive.  The in-place tar path cannot use a rename, so it rolls the file
+//! back to its pre-append length instead.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -23,6 +23,7 @@ use globset::GlobSet;
 use crate::cmd::Format;
 use crate::error::{Error, Result};
 use crate::filter;
+use crate::output::{FileId, OutputFile};
 use crate::{CompressOpts, progress::NoProgress};
 
 /// `Append` always writes the new entry; `Update` only writes it when the
@@ -48,11 +49,6 @@ fn default_level_for(fmt: Format) -> Option<u32> {
 /// of this.  See `tar` crate's BLOCK_SIZE constant.
 const TAR_BLOCK: u64 = 512;
 
-/// Path for the temporary file used by read-rewrite operations.
-fn temp_path(archive: &Utf8Path) -> Utf8PathBuf {
-    Utf8PathBuf::from(format!("{archive}.tmp.rzappend"))
-}
-
 // ── Public entry points ──────────────────────────────────────────────────────
 
 pub fn append(
@@ -66,6 +62,9 @@ pub fn append(
         AppendMode::Append => "append",
         AppendMode::Update => "update",
     };
+    let mut opts = opts.clone();
+    opts.skip_files.extend(FileId::of_path(archive));
+    let opts = &opts;
     // Stat every input up front: the tar backend mutates the archive before it
     // reaches the walk, so an unreadable path must abort while the archive is
     // still untouched.
@@ -145,8 +144,7 @@ fn tar_append(
         (idx, scan.body_end)
     };
 
-    let opts = filtered_opts(opts, archive_idx.as_ref());
-    let res = tar_write_appended(archive, body_end, inputs, &opts, archive_idx.as_ref());
+    let res = tar_write_appended(archive, body_end, inputs, opts, archive_idx.as_ref());
     if res.is_err() {
         // A failure part-way through the walk leaves the new entries half
         // written, and the abandoned builder's `Drop` stamps an EOF terminator
@@ -199,46 +197,6 @@ fn tar_truncate_and_terminate(archive: &Utf8Path, body_end: u64) -> Result<()> {
     file.write_all(&[0u8; 2 * TAR_BLOCK as usize])?;
     file.sync_all()?;
     Ok(())
-}
-
-/// Build a `CompressOpts` whose `excludes` set additionally rejects any
-/// input whose archive name has an mtime in `archive_idx` greater than or
-/// equal to the filesystem mtime — i.e. the archive's copy is at least as
-/// new as the input.
-///
-/// `update` semantics need this filter to apply at the per-file level inside
-/// the directory walk.  The walker calls `excludes.is_match(archive_name)`
-/// before descending; a glob set can't read mtimes, but it doesn't need to —
-/// we instead handle it via the time-window filter (`newer_than`) keyed off
-/// the archive's per-entry mtime.
-///
-/// In practice, for `update` we set `newer_than` per-input dynamically.
-/// Since `CompressOpts` is shared for the whole walk, we can't vary it per
-/// entry; the simplest correct approach is to filter the inputs themselves
-/// before walking — done by the caller path below for files, and via a
-/// per-walked-entry mtime check for directories.  This helper is the file
-/// path used for both: it just hands back `opts` unchanged because the
-/// per-entry mtime filter is applied inside [`AppendVisitor`] below.
-fn filtered_opts<'a>(
-    opts: &CompressOpts<'a>,
-    _archive_idx: Option<&HashMap<String, u64>>,
-) -> CompressOpts<'a> {
-    CompressOpts {
-        level: opts.level,
-        excludes: opts.excludes.clone(),
-        follow_symlinks: opts.follow_symlinks,
-        exclude_vcs_ignores: opts.exclude_vcs_ignores,
-        no_recursion: opts.no_recursion,
-        progress: opts.progress,
-        fixed_mtime: opts.fixed_mtime,
-        fixed_uid: opts.fixed_uid,
-        fixed_gid: opts.fixed_gid,
-        fixed_mode: opts.fixed_mode,
-        newer_than: opts.newer_than,
-        older_than: opts.older_than,
-        ignore_failed_read: opts.ignore_failed_read,
-        password: opts.password.clone(),
-    }
 }
 
 /// Walk `inputs` and append entries to `builder`, applying `update`
@@ -579,9 +537,8 @@ impl EncoderHandle for GzHandle {
     fn finish(mut self: Box<Self>) -> Result<()> {
         let b = self.builder.take().ok_or_else(builder_taken_err)?;
         let enc = b.into_inner()?;
-        let buf = enc.finish()?;
-        let file = buf.into_inner().map_err(std::io::Error::other)?;
-        file.sync_all()?;
+        let mut buf = enc.finish()?;
+        buf.flush()?;
         Ok(())
     }
 }
@@ -648,8 +605,7 @@ impl EncoderHandle for ZstHandle {
         let mut compressed = Vec::new();
         ruzstd::encoding::compress(std::io::Cursor::new(&tar_data), &mut compressed, self.level);
         out.write_all(&compressed)?;
-        let file = out.into_inner().map_err(std::io::Error::other)?;
-        file.sync_all()?;
+        out.flush()?;
         Ok(())
     }
 }
@@ -692,9 +648,8 @@ impl EncoderHandle for XzHandle {
     fn finish(mut self: Box<Self>) -> Result<()> {
         let b = self.builder.take().ok_or_else(builder_taken_err)?;
         let enc = b.into_inner()?;
-        let buf = enc.finish()?;
-        let file = buf.into_inner().map_err(std::io::Error::other)?;
-        file.sync_all()?;
+        let mut buf = enc.finish()?;
+        buf.flush()?;
         Ok(())
     }
 }
@@ -737,9 +692,8 @@ impl EncoderHandle for LzmaRust2XzHandle {
     fn finish(mut self: Box<Self>) -> Result<()> {
         let b = self.builder.take().ok_or_else(builder_taken_err)?;
         let enc = b.into_inner()?;
-        let buf = enc.finish()?;
-        let file = buf.into_inner().map_err(std::io::Error::other)?;
-        file.sync_all()?;
+        let mut buf = enc.finish()?;
+        buf.flush()?;
         Ok(())
     }
 }
@@ -784,9 +738,8 @@ impl EncoderHandle for Bz2Handle {
     fn finish(mut self: Box<Self>) -> Result<()> {
         let b = self.builder.take().ok_or_else(builder_taken_err)?;
         let enc = b.into_inner()?;
-        let buf = enc.finish()?;
-        let file = buf.into_inner().map_err(std::io::Error::other)?;
-        file.sync_all()?;
+        let mut buf = enc.finish()?;
+        buf.flush()?;
         Ok(())
     }
 }
@@ -799,22 +752,6 @@ fn builder_taken_err() -> Error {
 
 fn tar_compressed_append(
     archive: &Utf8Path,
-    fmt: Format,
-    inputs: &[Utf8PathBuf],
-    mode: AppendMode,
-    opts: &CompressOpts<'_>,
-) -> Result<()> {
-    let tmp = temp_path(archive);
-    let res = tar_compressed_append_into(archive, &tmp, fmt, inputs, mode, opts);
-    if res.is_err() {
-        let _ = fs_err::remove_file(&tmp);
-    }
-    res
-}
-
-fn tar_compressed_append_into(
-    archive: &Utf8Path,
-    tmp: &Utf8Path,
     fmt: Format,
     inputs: &[Utf8PathBuf],
     mode: AppendMode,
@@ -863,48 +800,34 @@ fn tar_compressed_append_into(
         (None, HashSet::new())
     };
 
-    let out_file = fs_err::File::create(tmp)?;
-    let out_buf = BufWriter::new(out_file);
-    let mut handle = tar_compressed_writer(fmt, out_buf, level)?;
+    let out = OutputFile::create(archive)?;
+    let mut opts = opts.clone();
+    opts.skip_files.extend(out.id());
+    let mut handle = tar_compressed_writer(fmt, BufWriter::new(out.writer()?), level)?;
 
     let mut reader = open_tar_reader(archive, fmt)?;
     let mut keep = |name: &str| !superseded.contains(&written_name(name));
     handle.copy_existing(&mut reader, &mut keep)?;
 
-    handle.append_inputs(inputs, opts, archive_idx.as_ref())?;
+    handle.append_inputs(inputs, &opts, archive_idx.as_ref())?;
     handle.finish()?;
-
-    fs_err::rename(tmp, archive)?;
-    Ok(())
+    out.commit()
 }
 
 fn tar_remove(archive: &Utf8Path, glob: &GlobSet) -> Result<()> {
     // Read-rewrite under a temp file, even for uncompressed tar.  Could be
     // done in place by truncating after each surviving entry, but the temp
     // file approach is simpler and atomic via rename.
-    let tmp = temp_path(archive);
-    let res = tar_remove_into(archive, &tmp, glob);
-    if res.is_err() {
-        let _ = fs_err::remove_file(&tmp);
-    }
-    res
-}
-
-fn tar_remove_into(archive: &Utf8Path, tmp: &Utf8Path, glob: &GlobSet) -> Result<()> {
-    let out_file = fs_err::File::create(tmp)?;
-    let out_buf = BufWriter::new(out_file);
-    let mut builder = tar::Builder::new(out_buf);
+    let out = OutputFile::create(archive)?;
+    let mut builder = tar::Builder::new(BufWriter::new(out.writer()?));
 
     let in_file = fs_err::File::open(archive)?;
     let mut reader: Box<dyn Read> = Box::new(BufReader::new(in_file));
     let mut keep = |name: &str| !glob.is_match(name.trim_end_matches('/'));
     copy_raw_entries(&mut builder, &mut reader, &mut keep)?;
 
-    let buf = builder.into_inner()?;
-    let file = buf.into_inner().map_err(std::io::Error::other)?;
-    file.sync_all()?;
-    fs_err::rename(tmp, archive)?;
-    Ok(())
+    builder.into_inner()?.flush()?;
+    out.commit()
 }
 
 fn tar_compressed_remove(
@@ -913,25 +836,9 @@ fn tar_compressed_remove(
     glob: &GlobSet,
     level: Option<u32>,
 ) -> Result<()> {
-    let tmp = temp_path(archive);
-    let res = tar_compressed_remove_into(archive, &tmp, fmt, glob, level);
-    if res.is_err() {
-        let _ = fs_err::remove_file(&tmp);
-    }
-    res
-}
-
-fn tar_compressed_remove_into(
-    archive: &Utf8Path,
-    tmp: &Utf8Path,
-    fmt: Format,
-    glob: &GlobSet,
-    level: Option<u32>,
-) -> Result<()> {
     let level = level.or_else(|| default_level_for(fmt));
-    let out_file = fs_err::File::create(tmp)?;
-    let out_buf = BufWriter::new(out_file);
-    let mut handle = tar_compressed_writer(fmt, out_buf, level)?;
+    let out = OutputFile::create(archive)?;
+    let mut handle = tar_compressed_writer(fmt, BufWriter::new(out.writer()?), level)?;
 
     let mut reader = open_tar_reader(archive, fmt)?;
     let mut keep = |name: &str| !glob.is_match(name.trim_end_matches('/'));
@@ -944,9 +851,7 @@ fn tar_compressed_remove_into(
     };
     handle.append_inputs(empty, &opts, None)?;
     handle.finish()?;
-
-    fs_err::rename(tmp, archive)?;
-    Ok(())
+    out.commit()
 }
 
 // ── zip ──────────────────────────────────────────────────────────────────────
@@ -1041,12 +946,7 @@ fn zip_append(
     // rejects any name already there, which is exactly the case `update` hits.
     // Rewriting instead lets a planned entry supersede the archived copy —
     // Info-ZIP's behaviour — and keeps the original intact on failure.
-    let tmp = temp_path(archive);
-    let res = zip_rewrite_with(archive, &tmp, &planned, opts);
-    if res.is_err() {
-        let _ = fs_err::remove_file(&tmp);
-    }
-    res
+    zip_rewrite_with(archive, &planned, opts)
 }
 
 /// Resolve which filesystem entries an append/update would write, without
@@ -1157,11 +1057,10 @@ where
     Ok(())
 }
 
-/// Copy every archived entry the plan does not supersede into `tmp`, write the
-/// planned entries after them, then rename `tmp` over `archive`.
+/// Rewrite `archive` with every entry the plan does not supersede, followed by
+/// the planned entries.
 fn zip_rewrite_with(
     archive: &Utf8Path,
-    tmp: &Utf8Path,
     planned: &[PlannedZipEntry],
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
@@ -1169,8 +1068,8 @@ fn zip_rewrite_with(
 
     let in_file = fs_err::File::open(archive)?;
     let mut src = zip::ZipArchive::new(in_file)?;
-    let out_file = fs_err::File::create(tmp)?;
-    let mut dst = zip::ZipWriter::new(out_file);
+    let out = OutputFile::create(archive)?;
+    let mut dst = zip::ZipWriter::new(out.writer()?);
 
     for i in 0..src.len() {
         let skip = superseded.contains(src.by_index_raw(i)?.name().trim_end_matches('/'));
@@ -1204,10 +1103,8 @@ fn zip_rewrite_with(
         }
     }
 
-    let file = dst.finish()?;
-    file.sync_all()?;
-    fs_err::rename(tmp, archive)?;
-    Ok(())
+    dst.finish()?;
+    out.commit()
 }
 
 fn should_add_zip_entry(
@@ -1223,19 +1120,10 @@ fn should_add_zip_entry(
 }
 
 fn zip_remove(archive: &Utf8Path, glob: &GlobSet) -> Result<()> {
-    let tmp = temp_path(archive);
-    let res = zip_remove_into(archive, &tmp, glob);
-    if res.is_err() {
-        let _ = fs_err::remove_file(&tmp);
-    }
-    res
-}
-
-fn zip_remove_into(archive: &Utf8Path, tmp: &Utf8Path, glob: &GlobSet) -> Result<()> {
     let in_file = fs_err::File::open(archive)?;
     let mut src = zip::ZipArchive::new(in_file)?;
-    let out_file = fs_err::File::create(tmp)?;
-    let mut dst = zip::ZipWriter::new(out_file);
+    let out = OutputFile::create(archive)?;
+    let mut dst = zip::ZipWriter::new(out.writer()?);
 
     for i in 0..src.len() {
         let name = src.by_index_raw(i)?.name().to_owned();
@@ -1245,8 +1133,6 @@ fn zip_remove_into(archive: &Utf8Path, tmp: &Utf8Path, glob: &GlobSet) -> Result
         carry_zip_entry(&mut src, i, &mut dst)?;
     }
 
-    let file = dst.finish()?;
-    file.sync_all()?;
-    fs_err::rename(tmp, archive)?;
-    Ok(())
+    dst.finish()?;
+    out.commit()
 }

@@ -4,28 +4,16 @@ use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::error::Result;
 use crate::filter;
+use crate::output::create_archive;
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 // ── Compress ──────────────────────────────────────────────────────────────────
 
 pub fn compress(inputs: &[Utf8PathBuf], output: &Utf8Path, opts: &CompressOpts<'_>) -> Result<()> {
-    let inputs = filter::validate_inputs(inputs, opts)?;
-
-    let file = fs_err::File::create(output)?;
-    let buf = BufWriter::new(file);
-    let mut builder = tar::Builder::new(buf);
-    builder.follow_symlinks(opts.follow_symlinks);
-
-    filter::append_inputs(&mut builder, &inputs, opts)?;
-
-    let buf = builder.into_inner()?;
-    let file = buf.into_inner().map_err(std::io::Error::other)?;
-    file.sync_all()?;
-
-    Ok(())
+    create_archive(inputs, output, opts, |file, inputs, opts| {
+        write_archive(inputs, file, opts)
+    })
 }
-
-// ── Compress to writer ───────────────────────────────────────────────────────
 
 pub fn compress_to_writer<W: std::io::Write>(
     inputs: &[Utf8PathBuf],
@@ -33,12 +21,17 @@ pub fn compress_to_writer<W: std::io::Write>(
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
     let inputs = filter::validate_inputs(inputs, opts)?;
+    write_archive(&inputs, writer, opts)
+}
 
-    let buf = std::io::BufWriter::new(writer);
-    let mut builder = tar::Builder::new(buf);
+fn write_archive<W: std::io::Write>(
+    inputs: &[Utf8PathBuf],
+    writer: W,
+    opts: &CompressOpts<'_>,
+) -> Result<()> {
+    let mut builder = tar::Builder::new(BufWriter::new(writer));
     builder.follow_symlinks(opts.follow_symlinks);
-
-    filter::append_inputs(&mut builder, &inputs, opts)?;
+    filter::append_inputs(&mut builder, inputs, opts)?;
 
     let buf = builder.into_inner()?;
     let mut writer = buf.into_inner().map_err(std::io::Error::from)?;

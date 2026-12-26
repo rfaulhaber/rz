@@ -7,6 +7,7 @@ use ruzstd::encoding::CompressionLevel;
 
 use crate::error::{Error, Result};
 use crate::filter;
+use crate::output::create_archive;
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 /// Block size for parallel zstd compression (1 MiB).
@@ -21,45 +22,37 @@ const PARALLEL_BLOCK_SIZE: usize = 1024 * 1024;
 // ── Compress ──────────────────────────────────────────────────────────────────
 
 pub fn compress(inputs: &[Utf8PathBuf], output: &Utf8Path, opts: &CompressOpts<'_>) -> Result<()> {
-    let inputs = filter::validate_inputs(inputs, opts)?;
-    let level = resolve_zstd_level(opts.level)?;
-
-    let mut tar_data = Vec::new();
-    {
-        let mut builder = tar::Builder::new(&mut tar_data);
-        builder.follow_symlinks(opts.follow_symlinks);
-        filter::append_inputs(&mut builder, &inputs, opts)?;
-        builder.into_inner()?;
-    }
-
-    let file = fs_err::File::create(output)?;
-    let mut buf = BufWriter::new(file);
-    parallel_zst_compress(&tar_data, &mut buf, level)?;
-    let file = buf.into_inner().map_err(std::io::Error::other)?;
-    file.sync_all()?;
-
-    Ok(())
+    create_archive(inputs, output, opts, |file, inputs, opts| {
+        write_archive(inputs, file, opts)
+    })
 }
-
-// ── Compress to writer ───────────────────────────────────────────────────────
 
 pub fn compress_to_writer<W: std::io::Write>(
     inputs: &[Utf8PathBuf],
-    mut writer: W,
+    writer: W,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
     let inputs = filter::validate_inputs(inputs, opts)?;
+    write_archive(&inputs, writer, opts)
+}
+
+fn write_archive<W: std::io::Write>(
+    inputs: &[Utf8PathBuf],
+    writer: W,
+    opts: &CompressOpts<'_>,
+) -> Result<()> {
     let level = resolve_zstd_level(opts.level)?;
 
-    let mut tar_data = Vec::new();
-    {
-        let mut builder = tar::Builder::new(&mut tar_data);
-        builder.follow_symlinks(opts.follow_symlinks);
-        filter::append_inputs(&mut builder, &inputs, opts)?;
-        builder.into_inner()?;
-    }
+    // Buffer the tar archive in memory, then compress it in parallel blocks.
+    let mut builder = tar::Builder::new(Vec::new());
+    builder.follow_symlinks(opts.follow_symlinks);
+    filter::append_inputs(&mut builder, inputs, opts)?;
+    let tar_data = builder.into_inner()?;
 
-    parallel_zst_compress(&tar_data, &mut writer, level)?;
+    let mut buf = BufWriter::new(writer);
+    parallel_zst_compress(&tar_data, &mut buf, level)?;
+    let mut writer = buf.into_inner().map_err(io::Error::from)?;
+    writer.flush()?;
     Ok(())
 }
 

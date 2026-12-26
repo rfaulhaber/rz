@@ -2,6 +2,7 @@ use camino::Utf8PathBuf;
 use globset::GlobSet;
 use serde::Serialize;
 
+use crate::output::FileId;
 use crate::progress::{NoProgress, ProgressReport};
 
 pub mod cmd;
@@ -10,6 +11,7 @@ pub mod filter;
 pub mod format;
 mod member_reader;
 pub mod modify;
+pub mod output;
 pub mod progress;
 pub mod seven_z;
 pub mod tar;
@@ -48,6 +50,7 @@ pub struct ArchiveInfo {
 }
 
 /// Options for compress operations.
+#[derive(Clone)]
 pub struct CompressOpts<'a> {
     pub level: Option<u32>,
     pub excludes: GlobSet,
@@ -73,6 +76,10 @@ pub struct CompressOpts<'a> {
     pub ignore_failed_read: bool,
     /// Password for encrypting the archive (zip and 7z only).
     pub password: Option<String>,
+    /// Files to leave out wherever they turn up in the inputs.  The functions
+    /// that write to a path add their output here themselves; set it when
+    /// writing to a stream that ends up in a file.
+    pub skip_files: Vec<FileId>,
 }
 
 /// Options for decompress operations.
@@ -120,6 +127,7 @@ impl CompressOpts<'_> {
             older_than: None,
             ignore_failed_read: false,
             password: None,
+            skip_files: Vec::new(),
         }
     }
 }

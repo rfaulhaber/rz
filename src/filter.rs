@@ -212,6 +212,12 @@ pub fn walk_dir<F>(
 where
     F: FnMut(WalkEntry) -> Result<()>,
 {
+    let visit = &mut |entry: WalkEntry| {
+        if !entry.is_dir && is_skipped_file(&entry.fs_path, opts) {
+            return Ok(());
+        }
+        visit(entry)
+    };
     if opts.exclude_vcs_ignores {
         walk_dir_vcs(dir, prefix, &opts.excludes, opts.follow_symlinks, visit)
     } else {
@@ -223,6 +229,20 @@ where
         })?;
         walk_dir_simple(dir, prefix, &opts.excludes, opts.follow_symlinks, visit)
     }
+}
+
+/// Returns `true` when `path` is one of the files in `opts.skip_files`.  A
+/// symlink to one counts only when links are followed; otherwise it is stored
+/// as a link.
+fn is_skipped_file(path: &Utf8Path, opts: &CompressOpts<'_>) -> bool {
+    if opts.skip_files.is_empty() {
+        return false;
+    }
+    let is_link = fs_err::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+    if is_link && !opts.follow_symlinks {
+        return false;
+    }
+    crate::output::FileId::of_path(path).is_some_and(|id| opts.skip_files.contains(&id))
 }
 
 /// Standard directory walk (no VCS-ignore awareness).
@@ -459,6 +479,8 @@ fn stat_input_raw(path: &Utf8Path, follow_symlinks: bool) -> std::io::Result<std
 ///   - reported as [`Error::CannotReadInput`] (default), aborting the whole
 ///     operation before the output file is touched, or
 ///   - warned to stderr and skipped (when `opts.ignore_failed_read` is set).
+/// - Inputs that are the output archive itself are warned about and skipped,
+///   so that `rz compress * -o out.tar` can be repeated.
 /// - If no inputs survive validation, returns [`Error::NoReadableInputs`]
 ///   so we never write an empty archive.
 ///
@@ -478,6 +500,14 @@ pub fn validate_inputs(
             continue;
         }
         match stat_input_raw(input, opts.follow_symlinks) {
+            Ok(_) if is_skipped_file(input, opts) => {
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(
+                    stderr,
+                    "rz: warning: skipping `{}`: it is the archive being written",
+                    crate::progress::escape_entry_name(input.as_str()),
+                );
+            }
             Ok(_) => valid.push(input.clone()),
             Err(source) if opts.ignore_failed_read => {
                 let mut stderr = std::io::stderr().lock();
@@ -1307,7 +1337,7 @@ pub fn collect_compress_paths(
     for input in inputs {
         let meta = input_metadata(input, opts.follow_symlinks)?;
         let name = input_base_name(input)?;
-        if opts.excludes.is_match(&name) {
+        if opts.excludes.is_match(&name) || is_skipped_file(input, opts) {
             continue;
         }
         if meta.is_dir() {

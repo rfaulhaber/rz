@@ -53,6 +53,10 @@ the whole archive. A terminal/empty stdin yields `Error::NoInput` instead of han
 - `src/filter.rs` — exclude/include patterns, path stripping, tar/zip extraction helpers,
   `should_extract()` predicate, `verify_tar_entries()`, `extract_tar_to_writer()`,
   `count_tar_entries()`, `CountingReader` (byte-tally adapter used by `info_from_reader`)
+- `src/output.rs` — `create_archive()` / `OutputFile`: every archive written to a path goes to a
+  temporary file beside it and is renamed into place, keeping the old file's mode; `FileId` keeps
+  the walk from archiving its own output
+- `src/member_reader.rs` — `GzReader` / `BzReader`: multi-member gzip and bzip2 decoding
 - `src/progress.rs` — `ProgressReport` trait, `BarProgress`, `NoProgress`, `VerboseReport` decorator
 
 ## Enforced Conventions (clippy + clippy.toml)

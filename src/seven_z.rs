@@ -10,22 +10,15 @@ use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 // ── Compress ──────────────────────────────────────────────────────────────────
 
 pub fn compress(inputs: &[Utf8PathBuf], output: &Utf8Path, opts: &CompressOpts<'_>) -> Result<()> {
-    let inputs = crate::filter::validate_inputs(inputs, opts)?;
-    let result = compress_validated(&inputs, output, opts);
-    if result.is_err() {
-        // A failure part-way through leaves a truncated, unreadable archive
-        // at the output path — same cleanup the zip path does.
-        let _ = fs_err::remove_file(output);
-    }
-    result
+    crate::output::create_archive(inputs, output, opts, write_archive)
 }
 
-fn compress_validated(
+fn write_archive(
+    file: fs_err::File,
     inputs: &[Utf8PathBuf],
-    output: &Utf8Path,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
-    let mut writer = sevenz_rust2::ArchiveWriter::create(output)?;
+    let mut writer = sevenz_rust2::ArchiveWriter::new(file.into_parts().0)?;
 
     // Resolve the compression method from the requested level: 0 (or `--store`,
     // which main.rs maps to level 0) selects COPY (no compression); 1..=9 map to
@@ -76,8 +69,7 @@ fn compress_validated(
             push_file_entry(&mut writer, input, &name, &meta, opts)?;
         }
     }
-    let file = writer.finish()?;
-    file.sync_all()?;
+    writer.finish()?;
     Ok(())
 }
 

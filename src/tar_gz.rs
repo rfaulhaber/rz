@@ -9,6 +9,7 @@ use rayon::slice::ParallelSlice;
 use crate::error::Result;
 use crate::filter;
 use crate::member_reader::GzReader;
+use crate::output::create_archive;
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 /// Block size for parallel gzip compression (1 MiB).
@@ -36,46 +37,37 @@ pub(crate) fn validate_level(level: u32) -> Result<u32> {
 // ── Compress ──────────────────────────────────────────────────────────────────
 
 pub fn compress(inputs: &[Utf8PathBuf], output: &Utf8Path, opts: &CompressOpts<'_>) -> Result<()> {
-    let inputs = filter::validate_inputs(inputs, opts)?;
-    let level = validate_level(opts.level.unwrap_or(6))?;
-
-    // Buffer the tar archive in memory, then gzip-compress in parallel blocks.
-    let mut tar_data = Vec::new();
-    {
-        let mut builder = tar::Builder::new(&mut tar_data);
-        builder.follow_symlinks(opts.follow_symlinks);
-        filter::append_inputs(&mut builder, &inputs, opts)?;
-        builder.into_inner()?;
-    }
-
-    let file = fs_err::File::create(output)?;
-    let mut buf = BufWriter::new(file);
-    parallel_gz_compress(&tar_data, &mut buf, level)?;
-    let file = buf.into_inner().map_err(io::Error::other)?;
-    file.sync_all()?;
-
-    Ok(())
+    create_archive(inputs, output, opts, |file, inputs, opts| {
+        write_archive(inputs, file, opts)
+    })
 }
-
-// ── Compress to writer ───────────────────────────────────────────────────────
 
 pub fn compress_to_writer<W: std::io::Write>(
     inputs: &[Utf8PathBuf],
-    mut writer: W,
+    writer: W,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
     let inputs = filter::validate_inputs(inputs, opts)?;
+    write_archive(&inputs, writer, opts)
+}
+
+fn write_archive<W: std::io::Write>(
+    inputs: &[Utf8PathBuf],
+    writer: W,
+    opts: &CompressOpts<'_>,
+) -> Result<()> {
     let level = validate_level(opts.level.unwrap_or(6))?;
 
-    let mut tar_data = Vec::new();
-    {
-        let mut builder = tar::Builder::new(&mut tar_data);
-        builder.follow_symlinks(opts.follow_symlinks);
-        filter::append_inputs(&mut builder, &inputs, opts)?;
-        builder.into_inner()?;
-    }
+    // Buffer the tar archive in memory, then compress it in parallel blocks.
+    let mut builder = tar::Builder::new(Vec::new());
+    builder.follow_symlinks(opts.follow_symlinks);
+    filter::append_inputs(&mut builder, inputs, opts)?;
+    let tar_data = builder.into_inner()?;
 
-    parallel_gz_compress(&tar_data, &mut writer, level)?;
+    let mut buf = BufWriter::new(writer);
+    parallel_gz_compress(&tar_data, &mut buf, level)?;
+    let mut writer = buf.into_inner().map_err(io::Error::from)?;
+    writer.flush()?;
     Ok(())
 }
 

@@ -4,6 +4,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 
 use crate::error::Result;
 use crate::filter;
+use crate::output::create_archive;
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 /// Validate the requested xz preset.
@@ -25,84 +26,38 @@ pub(crate) fn validate_level(level: u32) -> Result<u32> {
 
 // ── Compress ──────────────────────────────────────────────────────────────────
 
-#[cfg(feature = "xz2")]
 pub fn compress(inputs: &[Utf8PathBuf], output: &Utf8Path, opts: &CompressOpts<'_>) -> Result<()> {
-    let inputs = filter::validate_inputs(inputs, opts)?;
-    let level = validate_level(opts.level.unwrap_or(6))?;
-    let file = fs_err::File::create(output)?;
-    let buf = BufWriter::new(file);
-    let encoder = xz2::write::XzEncoder::new(buf, level);
-    let mut builder = tar::Builder::new(encoder);
-    builder.follow_symlinks(opts.follow_symlinks);
-
-    filter::append_inputs(&mut builder, &inputs, opts)?;
-
-    let encoder = builder.into_inner()?;
-    let buf = encoder.finish()?;
-    let file = buf.into_inner().map_err(std::io::Error::other)?;
-    file.sync_all()?;
-    Ok(())
+    create_archive(inputs, output, opts, |file, inputs, opts| {
+        write_archive(inputs, file, opts)
+    })
 }
 
-#[cfg(not(feature = "xz2"))]
-pub fn compress(inputs: &[Utf8PathBuf], output: &Utf8Path, opts: &CompressOpts<'_>) -> Result<()> {
+pub fn compress_to_writer<W: std::io::Write>(
+    inputs: &[Utf8PathBuf],
+    writer: W,
+    opts: &CompressOpts<'_>,
+) -> Result<()> {
     let inputs = filter::validate_inputs(inputs, opts)?;
+    write_archive(&inputs, writer, opts)
+}
+
+fn write_archive<W: std::io::Write>(
+    inputs: &[Utf8PathBuf],
+    writer: W,
+    opts: &CompressOpts<'_>,
+) -> Result<()> {
     let level = validate_level(opts.level.unwrap_or(6))?;
-    let file = fs_err::File::create(output)?;
-    let buf = BufWriter::new(file);
+    let buf = BufWriter::new(writer);
+    #[cfg(feature = "xz2")]
+    let encoder = xz2::write::XzEncoder::new(buf, level);
+    #[cfg(not(feature = "xz2"))]
     let encoder = lzma_rust2::XzWriter::new(buf, lzma_rust2::XzOptions::with_preset(level))?;
     let mut builder = tar::Builder::new(encoder);
     builder.follow_symlinks(opts.follow_symlinks);
+    filter::append_inputs(&mut builder, inputs, opts)?;
 
-    filter::append_inputs(&mut builder, &inputs, opts)?;
-
-    let encoder = builder.into_inner()?;
-    let buf = encoder.finish()?;
-    let file = buf.into_inner().map_err(std::io::Error::other)?;
-    file.sync_all()?;
-    Ok(())
-}
-
-// ── Compress to writer ───────────────────────────────────────────────────────
-
-#[cfg(feature = "xz2")]
-pub fn compress_to_writer<W: std::io::Write>(
-    inputs: &[Utf8PathBuf],
-    writer: W,
-    opts: &CompressOpts<'_>,
-) -> Result<()> {
-    let inputs = filter::validate_inputs(inputs, opts)?;
-    let level = validate_level(opts.level.unwrap_or(6))?;
-    let buf = BufWriter::new(writer);
-    let encoder = xz2::write::XzEncoder::new(buf, level);
-    let mut builder = tar::Builder::new(encoder);
-    builder.follow_symlinks(opts.follow_symlinks);
-
-    filter::append_inputs(&mut builder, &inputs, opts)?;
-
-    let encoder = builder.into_inner()?;
-    let buf = encoder.finish()?;
+    let buf = builder.into_inner()?.finish()?;
     let mut writer = buf.into_inner().map_err(std::io::Error::from)?;
-    writer.flush()?;
-    Ok(())
-}
-
-#[cfg(not(feature = "xz2"))]
-pub fn compress_to_writer<W: std::io::Write>(
-    inputs: &[Utf8PathBuf],
-    writer: W,
-    opts: &CompressOpts<'_>,
-) -> Result<()> {
-    let inputs = filter::validate_inputs(inputs, opts)?;
-    let level = validate_level(opts.level.unwrap_or(6))?;
-    let encoder = lzma_rust2::XzWriter::new(writer, lzma_rust2::XzOptions::with_preset(level))?;
-    let mut builder = tar::Builder::new(encoder);
-    builder.follow_symlinks(opts.follow_symlinks);
-
-    filter::append_inputs(&mut builder, &inputs, opts)?;
-
-    let encoder = builder.into_inner()?;
-    let mut writer = encoder.finish()?;
     writer.flush()?;
     Ok(())
 }

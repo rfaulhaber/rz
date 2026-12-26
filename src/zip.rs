@@ -92,16 +92,7 @@ pub(crate) fn compression_settings(level: Option<u32>) -> (CompressionMethod, Op
 }
 
 pub fn compress(inputs: &[Utf8PathBuf], output: &Utf8Path, opts: &CompressOpts<'_>) -> Result<()> {
-    let inputs = filter::validate_inputs(inputs, opts)?;
-
-    let file = fs_err::File::create(output)?;
-    let result = write_archive(file, &inputs, opts);
-    if result.is_err() {
-        // `ZipWriter`'s `Drop` finalises whatever was written, so bailing out
-        // mid-run would otherwise leave a valid-but-empty archive on disk.
-        let _ = fs_err::remove_file(output);
-    }
-    result
+    crate::output::create_archive(inputs, output, opts, write_archive)
 }
 
 fn write_archive(
@@ -166,8 +157,7 @@ fn write_archive(
         }
     }
 
-    let file = zip.finish()?.into_inner().map_err(|e| e.into_error())?;
-    file.sync_all()?;
+    zip.finish()?.into_inner().map_err(|e| e.into_error())?;
     Ok(())
 }
 
