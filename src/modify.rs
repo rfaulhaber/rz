@@ -848,26 +848,12 @@ fn zip_index(archive: &Utf8Path) -> Result<HashMap<String, u64>> {
     for i in 0..a.len() {
         let entry = a.by_index_raw(i)?;
         let name = entry.name()?.into_owned();
-        let mtime = entry.last_modified().map(zip_dt_to_secs).unwrap_or(0);
-        idx.insert(name, mtime);
+        let mtime = crate::zip::entry_mtime(&entry);
+        // The DOS field drops the odd second, so a file is only newer once it
+        // is past the last second the field can stand for.
+        idx.insert(name, mtime.secs + u64::from(!mtime.exact));
     }
     Ok(idx)
-}
-
-fn zip_dt_to_secs(dt: zip::DateTime) -> u64 {
-    let Ok(month) = time::Month::try_from(dt.month()) else {
-        return 0;
-    };
-    let Ok(date) = time::Date::from_calendar_date(dt.year() as i32, month, dt.day()) else {
-        return 0;
-    };
-    let Ok(t) = time::Time::from_hms(dt.hour(), dt.minute(), dt.second()) else {
-        return 0;
-    };
-    let stamp = time::PrimitiveDateTime::new(date, t)
-        .assume_utc()
-        .unix_timestamp();
-    if stamp >= 0 { stamp as u64 } else { 0 }
 }
 
 /// An entry the append/update walk decided to write, resolved before the
@@ -1021,7 +1007,7 @@ fn zip_rewrite_with(
             }
             PlannedZipEntry::File { name, fs_path } => {
                 let meta = filter::input_metadata(fs_path, opts.follow_symlinks)?;
-                dst.start_file(name, crate::zip::with_unix_mode(options, &meta))?;
+                dst.start_file(name, crate::zip::with_unix_mode(options, &meta)?)?;
                 let mut f = fs_err::File::open(fs_path)?;
                 let size = std::io::copy(&mut f, &mut dst)?;
                 opts.progress.set_entry(name);
