@@ -94,6 +94,16 @@ pub enum Error {
     },
 
     #[error(
+        "`{first}` and `{second}` would both be stored as `{name}`; compress them \
+         separately, or archive a directory that contains both"
+    )]
+    DuplicateInputName {
+        name: String,
+        first: Utf8PathBuf,
+        second: Utf8PathBuf,
+    },
+
+    #[error(
         "no readable inputs (all paths were missing, unreadable, or excluded); \
          refusing to write an empty archive"
     )]

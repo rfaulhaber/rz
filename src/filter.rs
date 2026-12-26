@@ -558,6 +558,9 @@ fn stat_input_raw(path: &Utf8Path, follow_symlinks: bool) -> std::io::Result<std
 ///   - warned to stderr and skipped (when `opts.ignore_failed_read` is set).
 /// - Inputs that are the output archive itself are warned about and skipped,
 ///   so that `rz compress * -o out.tar` can be repeated.
+/// - An input given twice is kept once.  Different inputs that would be stored
+///   under the same name are reported as [`Error::DuplicateInputName`], because
+///   only one of them would survive extraction.
 /// - If no inputs survive validation, returns [`Error::NoReadableInputs`]
 ///   so we never write an empty archive.
 ///
@@ -568,9 +571,11 @@ pub fn validate_inputs(
     inputs: &[Utf8PathBuf],
     opts: &CompressOpts<'_>,
 ) -> Result<Vec<Utf8PathBuf>> {
+    use std::collections::hash_map::Entry;
     use std::io::Write;
 
     let mut valid = Vec::with_capacity(inputs.len());
+    let mut names = std::collections::HashMap::new();
     for input in inputs {
         let name = input.file_name().unwrap_or(input.as_str());
         if opts.excludes.is_match(name) {
@@ -585,7 +590,27 @@ pub fn validate_inputs(
                     crate::progress::escape_entry_name(input.as_str()),
                 );
             }
-            Ok(_) => valid.push(input.clone()),
+            Ok(_) => {
+                // Collecting the components makes `.` and `./` equal.
+                let name: Utf8PathBuf = Utf8Path::new(&input_base_name(input)?)
+                    .components()
+                    .collect();
+                match names.entry(name) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(input);
+                        valid.push(input.clone());
+                    }
+                    Entry::Occupied(entry) => {
+                        if locate_input(entry.get())? != locate_input(input)? {
+                            return Err(Error::DuplicateInputName {
+                                name: entry.key().to_string(),
+                                first: Utf8PathBuf::clone(entry.get()),
+                                second: input.clone(),
+                            });
+                        }
+                    }
+                }
+            }
             Err(source) if opts.ignore_failed_read => {
                 let mut stderr = std::io::stderr().lock();
                 let _ = writeln!(stderr, "rz: warning: cannot read `{input}`: {source}");
@@ -602,6 +627,15 @@ pub fn validate_inputs(
         return Err(Error::NoReadableInputs);
     }
     Ok(valid)
+}
+
+/// Resolve the directory an input is in, but not the input itself: a symlink is
+/// a different input from the file it points to.
+fn locate_input(input: &Utf8Path) -> Result<Utf8PathBuf> {
+    Ok(match (input.parent(), input.file_name()) {
+        (Some(parent), Some(name)) => non_empty(parent).canonicalize_utf8()?.join(name),
+        _ => input.canonicalize_utf8()?,
+    })
 }
 
 // ── Stdout extraction ────────────────────────────────────────────────────────
@@ -1631,7 +1665,8 @@ pub fn read_paths_from_file(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
 // ── Dry-run helpers ─────────────────────────────────────────────────────────
 
 /// Collect all file paths that would be added to an archive from the given
-/// inputs, honouring exclude patterns.  Used by `--dry-run` on compress.
+/// inputs, honouring exclude patterns.  Used by `--dry-run` on compress, so it
+/// rejects the same inputs a real run does.
 ///
 /// Delegates to [`walk_dir`] for directory traversal.
 pub fn collect_compress_paths(
@@ -1639,10 +1674,10 @@ pub fn collect_compress_paths(
     opts: &CompressOpts<'_>,
 ) -> Result<Vec<String>> {
     let mut paths = Vec::new();
-    for input in inputs {
+    for input in &validate_inputs(inputs, opts)? {
         let meta = input_metadata(input, opts.follow_symlinks)?;
         let name = input_base_name(input)?;
-        if opts.excludes.is_match(&name) || is_skipped_file(input, opts) {
+        if opts.excludes.is_match(&name) {
             continue;
         }
         if meta.is_dir() {
