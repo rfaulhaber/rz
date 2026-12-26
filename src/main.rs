@@ -1,5 +1,6 @@
 use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::{CommandFactory, Parser};
@@ -63,6 +64,39 @@ fn reject_encryption_for_non_supported(fmt: &Format, password: &Option<String>) 
     Err(Error::EncryptionUnsupported(fmt.to_string()))
 }
 
+/// Set when a write failed because the program reading our output has exited.
+static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// Standard output for listings and extracted files.
+///
+/// Callers have to flush it, because errors can show up as late as that.  A
+/// closed pipe, as in `rz list x.tar | head -1`, stops the command like any
+/// other error, but [`main`] does not treat it as a failure.
+struct Stdout(std::io::StdoutLock<'static>);
+
+impl Stdout {
+    fn lock() -> Self {
+        Self(std::io::stdout().lock())
+    }
+
+    fn explain(e: std::io::Error) -> std::io::Error {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            STDOUT_CLOSED.store(true, Ordering::Relaxed);
+        }
+        std::io::Error::new(e.kind(), format!("cannot write to standard output: {e}"))
+    }
+}
+
+impl Write for Stdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf).map_err(Self::explain)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush().map_err(Self::explain)
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Some(n) = cli.threads
@@ -73,6 +107,9 @@ fn main() -> ExitCode {
             .build_global();
     }
     if let Err(e) = run(cli) {
+        if STDOUT_CLOSED.load(Ordering::Relaxed) {
+            return ExitCode::SUCCESS;
+        }
         let mut stderr = std::io::stderr().lock();
         // Error messages embed archive entry names (FileExists, PathTraversal,
         // unpack I/O errors), which hostile archives can lace with terminal
@@ -368,10 +405,11 @@ fn run(cli: Cli) -> Result<()> {
                         .collect(),
                 };
                 let paths = filter::collect_compress_paths(&input, &dry_opts)?;
-                let mut stdout = std::io::stdout().lock();
+                let mut stdout = Stdout::lock();
                 for p in &paths {
-                    let _ = writeln!(stdout, "{p}");
+                    writeln!(stdout, "{p}")?;
                 }
+                stdout.flush()?;
                 return Ok(());
             }
 
@@ -649,7 +687,7 @@ fn run(cli: Cli) -> Result<()> {
                     progress: &NoProgress,
                     password: None,
                 };
-                let mut stdout = std::io::stdout().lock();
+                let mut stdout = Stdout::lock();
                 for entry in &entries {
                     // The real run rejects names that escape the output
                     // directory before any filtering, and links that do once
@@ -682,13 +720,14 @@ fn run(cli: Cli) -> Result<()> {
                         } else {
                             dest
                         };
-                        let _ = writeln!(
+                        writeln!(
                             stdout,
                             "{}",
                             rz_archive::progress::escape_entry_name(dest.as_str())
-                        );
+                        )?;
                     }
                 }
+                stdout.flush()?;
                 return dry_opts.paths.check();
             }
 
@@ -750,7 +789,7 @@ fn run(cli: Cli) -> Result<()> {
             };
 
             if to_stdout {
-                let mut stdout = std::io::stdout().lock();
+                let mut stdout = Stdout::lock();
                 if from_stdin {
                     let reader = stdin_reader.take().ok_or(Error::NoInput)?;
                     match fmt {
@@ -794,6 +833,7 @@ fn run(cli: Cli) -> Result<()> {
                         other => return Err(Error::UnsupportedFormat(other.to_string())),
                     }
                 }
+                stdout.flush()?;
             } else if from_stdin {
                 let output = output.unwrap_or_else(|| ".".into());
                 let reader = stdin_reader.take().ok_or(Error::NoInput)?;
@@ -888,10 +928,10 @@ fn run(cli: Cli) -> Result<()> {
                 .filter(|e| filter::should_extract(e.path.as_str(), &includes, &excludes))
                 .collect();
 
-            let mut stdout = std::io::stdout().lock();
+            let mut stdout = Stdout::lock();
             if json {
-                let _ = serde_json::to_writer_pretty(&mut stdout, &filtered);
-                let _ = writeln!(stdout);
+                serde_json::to_writer_pretty(&mut stdout, &filtered).map_err(std::io::Error::from)?;
+                writeln!(stdout)?;
             } else {
                 for entry in &filtered {
                     // Entry names come straight from archive metadata —
@@ -901,16 +941,17 @@ fn run(cli: Cli) -> Result<()> {
                     if long {
                         let kind = if entry.is_dir { "d" } else { "-" };
                         let size_str = format_size(entry.size, human_readable);
-                        let _ = writeln!(
+                        writeln!(
                             stdout,
                             "{kind}{:06o}  {:>10}  {name}",
                             entry.mode, size_str,
-                        );
+                        )?;
                     } else {
-                        let _ = writeln!(stdout, "{name}");
+                        writeln!(stdout, "{name}")?;
                     }
                 }
             }
+            stdout.flush()?;
         }
 
         Command::Test {
@@ -998,24 +1039,25 @@ fn run(cli: Cli) -> Result<()> {
                 }
             };
 
-            let mut stdout = std::io::stdout().lock();
+            let mut stdout = Stdout::lock();
             if json {
-                let _ = serde_json::to_writer_pretty(&mut stdout, &info);
-                let _ = writeln!(stdout);
+                serde_json::to_writer_pretty(&mut stdout, &info).map_err(std::io::Error::from)?;
+                writeln!(stdout)?;
             } else {
-                let _ = writeln!(stdout, "Format:       {}", info.format);
-                let _ = writeln!(stdout, "Entries:      {}", info.entry_count);
-                let _ = writeln!(
+                writeln!(stdout, "Format:       {}", info.format)?;
+                writeln!(stdout, "Entries:      {}", info.entry_count)?;
+                writeln!(
                     stdout,
                     "Compressed:   {}",
                     format_size(info.compressed_size, human_readable)
-                );
-                let _ = writeln!(
+                )?;
+                writeln!(
                     stdout,
                     "Uncompressed: {}",
                     format_size(info.total_uncompressed, human_readable)
-                );
+                )?;
             }
+            stdout.flush()?;
         }
 
         Command::Formats { json } => {
@@ -1024,14 +1066,20 @@ fn run(cli: Cli) -> Result<()> {
 
         Command::Completions { shell } => {
             let mut cmd = Cli::command();
-            clap_complete::generate(shell, &mut cmd, "rz", &mut std::io::stdout().lock());
+            // `generate` panics when it cannot write.
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut cmd, "rz", &mut script);
+            let mut stdout = Stdout::lock();
+            stdout.write_all(&script)?;
+            stdout.flush()?;
         }
 
         Command::Man => {
             let cmd = Cli::command();
             let man = clap_mangen::Man::new(cmd);
-            let mut stdout = std::io::stdout().lock();
-            man.render(&mut stdout).map_err(Error::Io)?;
+            let mut stdout = Stdout::lock();
+            man.render(&mut stdout)?;
+            stdout.flush()?;
         }
 
         Command::Append {
@@ -1463,18 +1511,17 @@ fn print_formats(json: bool) -> Result<()> {
         })
         .collect();
 
+    let mut stdout = Stdout::lock();
     if json {
-        let mut stdout = std::io::stdout().lock();
         let json = serde_json::to_string(&formats).map_err(std::io::Error::other)?;
-        let _ = writeln!(stdout, "{}", json);
+        writeln!(stdout, "{}", json)?;
     } else {
-        let mut stdout = std::io::stdout().lock();
-        let _ = writeln!(
+        writeln!(
             stdout,
             "{:<12} {:<12} {:<16} STATUS",
             "FORMAT", "EXTENSION", "BACKEND"
-        );
-        let _ = writeln!(stdout, "{}", "-".repeat(52));
+        )?;
+        writeln!(stdout, "{}", "-".repeat(52))?;
 
         for OutputFormat {
             format,
@@ -1493,12 +1540,13 @@ fn print_formats(json: bool) -> Result<()> {
                 None => "-".into(),
             };
 
-            let _ = writeln!(
+            writeln!(
                 stdout,
                 "{format:<12} {extension:<12} {backend:<16} {status}"
-            );
+            )?;
         }
     }
+    stdout.flush()?;
     Ok(())
 }
 
