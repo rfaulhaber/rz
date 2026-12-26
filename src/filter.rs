@@ -656,79 +656,201 @@ fn metadata_mode(meta: &std::fs::Metadata) -> u32 {
     }
 }
 
-/// Append a single file to a tar builder, applying header overrides if set.
-fn append_file_entry<W: std::io::Write>(
+/// Append a single non-directory to a tar builder, applying header overrides if
+/// set.
+pub(crate) fn append_file_entry<W: std::io::Write>(
     builder: &mut tar::Builder<W>,
     fs_path: &Utf8Path,
     archive_name: &str,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
-    if has_header_overrides(opts) {
-        let meta = input_metadata(fs_path, opts.follow_symlinks)?;
-        let mut header = tar::Header::new_gnu();
-        header.set_metadata_in_mode(&meta, tar::HeaderMode::Deterministic);
-        header.set_mode(metadata_mode(&meta));
-
-        if opts.fixed_mtime.is_none() {
-            // Preserve original mtime if not explicitly overridden.
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            header.set_mtime(mtime);
-        }
-
-        apply_header_overrides(&mut header, opts);
-
-        let file_type = meta.file_type();
-        if file_type.is_symlink() {
-            // `set_metadata_in_mode` already leaves the header as
-            // `EntryType::symlink()` with size 0. Reading the target through
-            // `File::open` here would follow the link and stream the target's
-            // contents under this header instead of a link record, shifting
-            // every entry appended afterward and corrupting the archive.
-            //
-            // Pass the target straight through as raw bytes rather than
-            // validating UTF-8: `append_link` accepts any `AsRef<Path>` and
-            // handles non-UTF-8 targets (plus GNU long-link) the same way the
-            // no-override `append_path_with_name` path already does.
-            let target = fs_err::read_link(fs_path)?;
-            builder.append_link(&mut header, archive_name, target)?;
-        } else if file_type.is_file() {
-            header.set_size(meta.len());
-            let mut file = fs_err::File::open(fs_path)?;
-            builder.append_data(&mut header, archive_name, &mut file)?;
-        } else {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{FileTypeExt, MetadataExt};
-
-                if file_type.is_socket() {
-                    return Err(Error::Io(std::io::Error::other(format!(
-                        "{fs_path}: socket can not be archived"
-                    ))));
-                }
-                if file_type.is_char_device() || file_type.is_block_device() {
-                    // `Deterministic` mode's `fill_from` always zeroes
-                    // devmajor/devminor, so restore them from the raw rdev
-                    // the same way tar's own `append_special` does.
-                    let dev_id = meta.rdev();
-                    let dev_major = ((dev_id >> 32) & 0xffff_f000) | ((dev_id >> 8) & 0x0000_0fff);
-                    let dev_minor = ((dev_id >> 12) & 0xffff_ff00) | (dev_id & 0x0000_00ff);
-                    header.set_device_major(dev_major as u32)?;
-                    header.set_device_minor(dev_minor as u32)?;
-                }
-            }
-            // Fifo/char/block device — no payload, entry type already set by
-            // `set_metadata_in_mode`.
-            builder.append_data(&mut header, archive_name, std::io::empty())?;
-        }
-    } else {
+    let meta = input_metadata(fs_path, opts.follow_symlinks)?;
+    let file_type = meta.file_type();
+    if file_type.is_file() {
+        return append_regular_file(builder, fs_path, archive_name, opts);
+    }
+    if !has_header_overrides(opts) {
         builder.append_path_with_name(fs_path, archive_name)?;
+        return Ok(());
+    }
+
+    let mut header = header_with_overrides(&meta, opts);
+    if file_type.is_symlink() {
+        // `set_metadata_in_mode` already leaves the header as
+        // `EntryType::symlink()` with size 0. Reading the target through
+        // `File::open` here would follow the link and stream the target's
+        // contents under this header instead of a link record, shifting
+        // every entry appended afterward and corrupting the archive.
+        //
+        // Pass the target straight through as raw bytes rather than
+        // validating UTF-8: `append_link` accepts any `AsRef<Path>` and
+        // handles non-UTF-8 targets (plus GNU long-link) the same way the
+        // no-override `append_path_with_name` path already does.
+        let target = fs_err::read_link(fs_path)?;
+        builder.append_link(&mut header, archive_name, target)?;
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        if file_type.is_socket() {
+            return Err(Error::Io(std::io::Error::other(format!(
+                "{fs_path}: socket can not be archived"
+            ))));
+        }
+        if file_type.is_char_device() || file_type.is_block_device() {
+            // `Deterministic` mode's `fill_from` always zeroes
+            // devmajor/devminor, so restore them from the raw rdev
+            // the same way tar's own `append_special` does.
+            let dev_id = meta.rdev();
+            let dev_major = ((dev_id >> 32) & 0xffff_f000) | ((dev_id >> 8) & 0x0000_0fff);
+            let dev_minor = ((dev_id >> 12) & 0xffff_ff00) | (dev_id & 0x0000_00ff);
+            header.set_device_major(dev_major as u32)?;
+            header.set_device_minor(dev_minor as u32)?;
+        }
+    }
+    // Fifo/char/block device — no payload, entry type already set by
+    // `set_metadata_in_mode`.
+    builder.append_data(&mut header, archive_name, std::io::empty())?;
+    Ok(())
+}
+
+/// Build a header from `meta` with the reproducibility overrides applied.
+fn header_with_overrides(meta: &std::fs::Metadata, opts: &CompressOpts<'_>) -> tar::Header {
+    let mut header = tar::Header::new_gnu();
+    header.set_metadata_in_mode(meta, tar::HeaderMode::Deterministic);
+    header.set_mode(metadata_mode(meta));
+    // `Deterministic` stamps a constant mtime.
+    header.set_mtime(u64::try_from(fs_mtime_secs(meta)).unwrap_or(0));
+    apply_header_overrides(&mut header, opts);
+    header
+}
+
+/// Append a regular file whose length may change while it is read.
+fn append_regular_file<W: std::io::Write>(
+    builder: &mut tar::Builder<W>,
+    fs_path: &Utf8Path,
+    archive_name: &str,
+    opts: &CompressOpts<'_>,
+) -> Result<()> {
+    let mut file = fs_err::File::open(fs_path)?;
+    let meta = file.metadata()?;
+    let size = meta.len();
+
+    let mut header = if has_header_overrides(opts) {
+        header_with_overrides(&meta, opts)
+    } else if has_holes(file.file())? {
+        // tar-rs writes these as GNU sparse entries.  It reads no more than
+        // each data region it found, so growth is harmless, but a region that
+        // comes up short leaves the entry shorter than its header says.
+        builder.append_file(archive_name, file.file_mut())?;
+        if file.metadata()?.len() < size {
+            return Err(Error::Io(std::io::Error::other(format!(
+                "{fs_path}: file shrank while being read"
+            ))));
+        }
+        return Ok(());
+    } else {
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(&meta);
+        header
+    };
+
+    header.set_size(size);
+    let mut data = ExactReader::new(&mut file, size);
+    builder.append_data(&mut header, archive_name, &mut data)?;
+    if let Some(problem) = data.length_mismatch()? {
+        warn(&format!(
+            "`{}` {problem}",
+            crate::progress::escape_entry_name(fs_path.as_str())
+        ));
     }
     Ok(())
+}
+
+/// Returns `true` when the file has a hole, and rewinds it.
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+fn has_holes(mut file: &std::fs::File) -> std::io::Result<bool> {
+    use std::io::Seek;
+    use std::os::fd::AsRawFd;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use libc::lseek64 as lseek;
+    #[cfg(target_os = "freebsd")]
+    use libc::lseek;
+
+    // SAFETY: the descriptor is open for as long as `file` is borrowed.
+    let hole = unsafe { lseek(file.as_raw_fd(), 0, libc::SEEK_HOLE) };
+    file.rewind()?;
+    // The end of a file counts as a hole.  A negative result means that the
+    // file is empty or that the filesystem cannot tell.
+    Ok(u64::try_from(hole).is_ok_and(|hole| hole < file.metadata().map_or(0, |m| m.len())))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
+fn has_holes(_file: &std::fs::File) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// Yields exactly `size` bytes: longer input is cut off and shorter input is
+/// filled up with zeros, which is what GNU tar does.
+struct ExactReader<R> {
+    inner: R,
+    remaining: u64,
+    padded: u64,
+}
+
+impl<R: std::io::Read> ExactReader<R> {
+    fn new(inner: R, size: u64) -> Self {
+        Self {
+            inner,
+            remaining: size,
+            padded: 0,
+        }
+    }
+
+    /// Describe how the input differed from the promised size.  Only meaningful
+    /// once everything has been read.
+    fn length_mismatch(mut self) -> std::io::Result<Option<String>> {
+        if self.padded > 0 {
+            return Ok(Some(format!(
+                "is {} bytes shorter than expected; filled up with zeros",
+                self.padded
+            )));
+        }
+        let more = read_prefix(&mut self.inner, 1)?;
+        Ok((!more.is_empty())
+            .then(|| "is longer than expected; only the first part was stored".to_owned()))
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for ExactReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let want = usize::try_from(self.remaining).map_or(buf.len(), |r| r.min(buf.len()));
+        let buf = &mut buf[..want];
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = match self.inner.read(buf)? {
+            0 => {
+                buf.fill(0);
+                self.padded += buf.len() as u64;
+                buf.len()
+            }
+            n => n,
+        };
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+/// Print a warning to stderr.
+fn warn(message: &str) {
+    use std::io::Write;
+
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(stderr, "rz: warning: {message}");
 }
 
 /// Append a directory entry to a tar builder, applying header overrides if set.
@@ -740,21 +862,9 @@ fn append_dir_entry<W: std::io::Write>(
 ) -> Result<()> {
     if has_header_overrides(opts) {
         let meta = input_metadata(fs_path, opts.follow_symlinks)?;
-        let mut header = tar::Header::new_gnu();
-        header.set_metadata_in_mode(&meta, tar::HeaderMode::Deterministic);
+        let mut header = header_with_overrides(&meta, opts);
         header.set_entry_type(tar::EntryType::Directory);
         header.set_size(0);
-        header.set_mode(metadata_mode(&meta));
-        if opts.fixed_mtime.is_none() {
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            header.set_mtime(mtime);
-        }
-        apply_header_overrides(&mut header, opts);
         header.set_cksum();
         builder.append_data(&mut header, archive_name, std::io::empty())?;
     } else {

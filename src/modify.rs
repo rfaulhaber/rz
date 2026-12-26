@@ -231,7 +231,7 @@ fn append_inputs_with_index<W: Write>(
             if !update_wants(&name, &meta, idx) {
                 continue;
             }
-            append_one_file(builder, input, &name, opts)?;
+            filter::append_file_entry(builder, input, &name, opts)?;
             opts.progress.set_entry(&name);
             opts.progress.inc(meta.len());
         }
@@ -294,7 +294,7 @@ fn walk_and_append_with_index<W: Write>(
         if entry.is_dir {
             builder.append_dir(&entry.archive_name, entry.fs_path.as_std_path())?;
         } else {
-            append_one_file(builder, &entry.fs_path, &entry.archive_name, opts)?;
+            filter::append_file_entry(builder, &entry.fs_path, &entry.archive_name, opts)?;
             opts.progress.set_entry(&entry.archive_name);
             opts.progress.inc(meta.len());
         }
@@ -338,21 +338,6 @@ fn plan_update_names(
         }
     }
     Ok(planned)
-}
-
-fn append_one_file<W: Write>(
-    builder: &mut tar::Builder<W>,
-    fs_path: &Utf8Path,
-    archive_name: &str,
-    opts: &CompressOpts<'_>,
-) -> Result<()> {
-    // Defer to the same single-file append used by compress, which handles
-    // all the header-override cases.  We re-implement the no-overrides
-    // branch here because the helper in `filter.rs` is private; the simple
-    // path is just `append_path_with_name`.
-    let _ = opts;
-    builder.append_path_with_name(fs_path, archive_name)?;
-    Ok(())
 }
 
 fn mtime_secs(meta: &std::fs::Metadata) -> u64 {
