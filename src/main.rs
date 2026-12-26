@@ -624,7 +624,7 @@ fn run(cli: Cli) -> Result<()> {
                         Format::TarXz => tar_xz::list(&input)?,
                         #[cfg(feature = "bzip2")]
                         Format::TarBz2 => tar_bz2::list(&input)?,
-                        Format::SevenZ => seven_z::list(&input)?,
+                        Format::SevenZ => seven_z::list(&input, password.as_deref())?,
                         #[allow(unreachable_patterns)]
                         other => return Err(Error::UnsupportedFormat(other.to_string())),
                     }
@@ -870,7 +870,7 @@ fn run(cli: Cli) -> Result<()> {
                     Format::TarXz => tar_xz::list(&input)?,
                     #[cfg(feature = "bzip2")]
                     Format::TarBz2 => tar_bz2::list(&input)?,
-                    Format::SevenZ => seven_z::list(&input)?,
+                    Format::SevenZ => seven_z::list(&input, password.as_deref())?,
                     #[allow(unreachable_patterns)]
                     other => return Err(Error::UnsupportedFormat(other.to_string())),
                 }
@@ -996,7 +996,7 @@ fn run(cli: Cli) -> Result<()> {
                     Format::TarXz => tar_xz::info(&input)?,
                     #[cfg(feature = "bzip2")]
                     Format::TarBz2 => tar_bz2::info(&input)?,
-                    Format::SevenZ => seven_z::info(&input)?,
+                    Format::SevenZ => seven_z::info(&input, password.as_deref())?,
                     #[allow(unreachable_patterns)]
                     other => return Err(Error::UnsupportedFormat(other.to_string())),
                 }
@@ -1202,7 +1202,7 @@ fn dispatch_list(fmt: Format, input: &Utf8Path) -> Result<Vec<rz_archive::Entry>
         Format::TarXz => tar_xz::list(input),
         #[cfg(feature = "bzip2")]
         Format::TarBz2 => tar_bz2::list(input),
-        Format::SevenZ => seven_z::list(input),
+        Format::SevenZ => seven_z::list(input, None),
         #[allow(unreachable_patterns)]
         other => Err(Error::UnsupportedFormat(other.to_string())),
     }

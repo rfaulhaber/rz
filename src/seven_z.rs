@@ -496,8 +496,15 @@ pub fn test(
 
 // ── List ──────────────────────────────────────────────────────────────────────
 
-pub fn list(input: &Utf8Path) -> Result<Vec<Entry>> {
-    let archive = sevenz_rust2::Archive::open(input)?;
+/// Read an archive's headers, which are often encrypted along with the contents.
+fn open_archive(input: &Utf8Path, password: Option<&str>) -> Result<sevenz_rust2::Archive> {
+    let password = password.map_or_else(Password::empty, Password::from);
+    let mut file = fs_err::File::open(input)?;
+    Ok(sevenz_rust2::Archive::read(&mut file, &password)?)
+}
+
+pub fn list(input: &Utf8Path, password: Option<&str>) -> Result<Vec<Entry>> {
+    let archive = open_archive(input, password)?;
     let mut entries = Vec::new();
     for file in &archive.files {
         let path = Utf8PathBuf::from(&file.name);
@@ -528,9 +535,9 @@ pub fn list(input: &Utf8Path) -> Result<Vec<Entry>> {
 
 // ── Info ──────────────────────────────────────────────────────────────────────
 
-pub fn info(input: &Utf8Path) -> Result<ArchiveInfo> {
+pub fn info(input: &Utf8Path, password: Option<&str>) -> Result<ArchiveInfo> {
     let compressed_size = fs_err::metadata(input)?.len();
-    let archive = sevenz_rust2::Archive::open(input)?;
+    let archive = open_archive(input, password)?;
 
     Ok(ArchiveInfo {
         format: "7z",

@@ -296,3 +296,45 @@ fn append_and_update_refuse_an_encrypted_zip() -> TestResult {
     }
     Ok(())
 }
+
+// ── list / info / dry-run ─────────────────────────────────────────────────────
+
+/// `rz` encrypts 7z headers too, so even the names need the password.
+#[test]
+fn seven_z_listings_use_the_password() -> TestResult {
+    let (_guard, tmp) = temp_utf8_dir()?;
+    let src = tmp.join("secret.txt");
+    fs_err::write(&src, b"secret")?;
+    let archive = tmp.join("a.7z");
+    rz_archive::seven_z::compress(&[src], &archive, &compress_opts_with_password("pw"))?;
+
+    let commands: [(&[&str], &str); 3] = [
+        (&["list"], "secret.txt"),
+        (&["info"], "Entries:      1"),
+        (&["decompress", "--dry-run"], "secret.txt"),
+    ];
+    for (command, expected) in commands {
+        let rz = |password: &[&str]| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_rz"))
+                .args(command)
+                .arg(archive.as_str())
+                .args(password)
+                .output()
+        };
+
+        let output = rz(&["--password", "pw"])?;
+        assert!(
+            output.status.success() && String::from_utf8(output.stdout)?.contains(expected),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        let output = rz(&[])?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(!output.status.success());
+        assert!(stderr.contains("archive is encrypted"), "{command:?}: {stderr}");
+
+        assert!(!rz(&["--password", "wrong"])?.status.success(), "{command:?}");
+    }
+    Ok(())
+}

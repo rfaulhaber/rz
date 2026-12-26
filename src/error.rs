@@ -22,7 +22,7 @@ pub enum Error {
     InvalidUtf8Path(String),
 
     #[error("7z: {0}")]
-    SevenZ(#[from] sevenz_rust2::Error),
+    SevenZ(#[source] sevenz_rust2::Error),
 
     #[error("zip: {0}")]
     Zip(#[from] zip::result::ZipError),
@@ -132,4 +132,13 @@ pub enum Error {
         format: String,
         feature: &'static str,
     },
+}
+
+impl From<sevenz_rust2::Error> for Error {
+    fn from(e: sevenz_rust2::Error) -> Self {
+        match e {
+            sevenz_rust2::Error::PasswordRequired => Self::PasswordRequired,
+            e => Self::SevenZ(e),
+        }
+    }
 }
