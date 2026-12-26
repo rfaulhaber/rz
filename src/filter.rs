@@ -169,17 +169,34 @@ fn normalize_rel_path(p: &Utf8Path) -> Utf8PathBuf {
 
 /// Build an `ignore::Walk` iterator that respects `.gitignore` rules.
 ///
+/// Inside a repository these are the rules git would use, including those from
+/// directories between `dir` and the top of the repository.  Elsewhere only
+/// `.gitignore` files in `dir` and below count: nothing says how far up to look,
+/// and a home directory kept in git often ignores everything.
+///
 /// This is the single source of truth for VCS-aware walking configuration.
 /// Used by tar compress, zip compress, 7z compress, and dry-run collection.
 pub fn vcs_walker(dir: &Utf8Path, follow_symlinks: bool) -> ignore::Walk {
+    let in_repository = is_in_repository(dir);
     ignore::WalkBuilder::new(dir.as_std_path())
         .standard_filters(false)
+        .parents(in_repository)
+        .require_git(in_repository)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
         .follow_links(follow_symlinks)
         .sort_by_file_name(|a, b| a.cmp(b))
         .build()
+}
+
+/// Returns `true` when `dir` or a directory above it is the top of a repository.
+fn is_in_repository(dir: &Utf8Path) -> bool {
+    // The same markers the `ignore` crate looks for.
+    dir.canonicalize_utf8().is_ok_and(|dir| {
+        dir.ancestors()
+            .any(|dir| dir.join(".git").exists() || dir.join(".jj").exists())
+    })
 }
 
 // ── Shared directory walker ────────────────────────────────────────────────
