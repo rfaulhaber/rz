@@ -233,7 +233,7 @@ pub(crate) fn write_symlink_entry<'k, W: io::Write + io::Seek>(
         Some(dt) => options.last_modified_time(dt),
         None => options,
     };
-    zip.add_symlink_from_path(archive_name, target_str, options)?;
+    zip.add_symlink(archive_name, target_str, options)?;
     opts.progress.set_entry(archive_name);
     opts.progress.inc(target_str.len() as u64);
     Ok(())
@@ -246,28 +246,29 @@ pub(crate) fn write_symlink_entry<'k, W: io::Write + io::Seek>(
 /// a hostile entry from becoming an unbounded read.
 pub(crate) const MAX_SYMLINK_TARGET: u64 = 8 * 1024;
 
-/// Extract a zip symlink entry to `out_path`.
+/// Extract a zip symlink entry to `dest_path` inside `output`.
 ///
 /// On Unix, creates a real symlink via `std::os::unix::fs::symlink`.  On other
 /// platforms, falls back to writing the link target as a plain text file —
 /// mirroring what typical Windows unzip tools do when they encounter a POSIX
 /// symlink entry they can't materialise.
 ///
-/// Rejects absolute targets and any `..` component via
-/// [`filter::safe_link_target`] — the same guard the tar path uses — so a later
-/// entry cannot be written *through* a freshly-created symlink into territory
-/// outside the output root (the classic symlink-based zip-slip).
+/// Rejects targets that lead outside `output` via
+/// [`filter::check_symlink_on_disk`] — the same guard the tar path uses — so a
+/// later entry cannot be written *through* a freshly-created symlink into
+/// territory outside the output root (the classic symlink-based zip-slip).
 ///
-/// Any path still present at `out_path` is removed first, because
+/// Any path still present there is removed first, because
 /// `symlink(2)` fails if the target already exists.  Presence is re-checked
 /// here rather than trusted from the caller's earlier stat: the `--backup`
 /// branch renames the original away in between, and acting on the stale
 /// answer used to abort the extraction with NotFound.
 fn extract_symlink_entry(
     entry: &mut zip::read::ZipFile<'_, fs_err::File>,
-    out_path: &Utf8Path,
+    output: &Utf8Path,
     dest_path: &Utf8Path,
 ) -> Result<u64> {
+    let out_path = &output.join(dest_path);
     // Never size this from `entry.size()`.  That is the central directory's
     // uncompressed_size, which the crate returns verbatim and never validates
     // against the actual content, so a ZIP64 entry can declare u64::MAX with
@@ -289,7 +290,7 @@ fn extract_symlink_entry(
     let target = std::str::from_utf8(&target_bytes)
         .map_err(|_| Error::InvalidUtf8Path(dest_path.to_string()))?;
 
-    filter::safe_link_target(dest_path.as_str(), target)?;
+    filter::check_symlink_on_disk(output, out_path, target)?;
 
     if fs_err::symlink_metadata(out_path).is_ok() {
         fs_err::remove_file(out_path)?;
@@ -606,7 +607,7 @@ fn extract_entry(
     }
 
     if entry.is_symlink() {
-        let written = extract_symlink_entry(&mut entry, &out_path, dest_path)?;
+        let written = extract_symlink_entry(&mut entry, output, dest_path)?;
         opts.progress.set_entry(dest_path.as_str());
         opts.progress.inc(written);
     } else {

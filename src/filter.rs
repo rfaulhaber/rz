@@ -372,26 +372,86 @@ pub fn safe_entry_path(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate that a symlink/hardlink target doesn't escape the output directory.
+/// Check, from the names alone, that the symlink `link` stays inside the output
+/// directory when it points to `target`.
 ///
-/// The `tar` crate's default `Entry::unpack` will happily create a symlink
-/// with an absolute or `..`-containing target, which opens a path-traversal
-/// hole: a subsequent entry whose name resolves *through* the symlink writes
-/// outside the extraction root.
-///
-/// Rejecting absolute paths and any `..` in targets closes the common
-/// attack vector.  Legitimate intra-archive symlinks (e.g. `bin/sh ->
-/// busybox`) remain valid.
+/// `link` is the link's own path relative to that directory.  This is what
+/// `--dry-run` can tell without the files; extraction uses
+/// [`check_symlink_on_disk`].
 pub fn safe_link_target(link: &str, target: &str) -> Result<()> {
-    if Utf8Path::new(target).is_absolute() {
-        return Err(Error::PathTraversal(format!("{link} -> {target}")));
+    let depth = Utf8Path::new(link).parent().map_or(0, |parent| {
+        parent
+            .components()
+            .filter(|c| matches!(c, camino::Utf8Component::Normal(_)))
+            .count()
+    });
+    match leading_parents(target) {
+        Some(parents) if parents <= depth => Ok(()),
+        _ => Err(Error::PathTraversal(format!("{link} -> {target}"))),
     }
-    for component in Utf8Path::new(target).components() {
-        if matches!(component, camino::Utf8Component::ParentDir) {
-            return Err(Error::PathTraversal(format!("{link} -> {target}")));
-        }
+}
+
+/// Check that a symlink about to be created at `dest` stays inside `output`
+/// when it points to `target`.
+///
+/// An entry extracted later is written *through* the link, so a link that leads
+/// outside turns into a write outside.  Three rules keep every link inside, and
+/// with it every path that passes through any number of them:
+///
+/// - `..` is counted from the directory that really holds the link.  With
+///   `a/b/up -> ../..`, the parent of `a/b/up/x` is `output` itself.
+/// - `..` may only come first.  What `q/r/../..` means depends on whether `q`
+///   is a link, which a later entry can change.
+/// - Absolute targets are rejected.
+///
+/// The parent directory of `dest` has to exist.
+pub fn check_symlink_on_disk(output: &Utf8Path, dest: &Utf8Path, target: &str) -> Result<()> {
+    let escapes = || {
+        let link = dest.strip_prefix(output).unwrap_or(dest);
+        Error::PathTraversal(format!("{link} -> {target}"))
+    };
+    let parents = leading_parents(target).ok_or_else(escapes)?;
+    if parents == 0 {
+        return Ok(());
+    }
+
+    let root = fs_err::canonicalize(non_empty(output))?;
+    let holder = fs_err::canonicalize(non_empty(dest.parent().unwrap_or(output)))?;
+    let depth = holder
+        .strip_prefix(&root)
+        .map_err(|_| escapes())?
+        .components()
+        .count();
+    if parents > depth {
+        return Err(escapes());
     }
     Ok(())
+}
+
+/// An empty relative path means the current directory, but the system calls
+/// reject it.
+fn non_empty(path: &Utf8Path) -> &Utf8Path {
+    if path.as_str().is_empty() {
+        Utf8Path::new(".")
+    } else {
+        path
+    }
+}
+
+/// Count the `..` components at the start of a link target.  `None` when the
+/// target is absolute or has a `..` further in.
+fn leading_parents(target: &str) -> Option<usize> {
+    let mut parents = 0;
+    let mut named = false;
+    for component in Utf8Path::new(target).components() {
+        match component {
+            camino::Utf8Component::CurDir => {}
+            camino::Utf8Component::ParentDir if !named => parents += 1,
+            camino::Utf8Component::Normal(_) => named = true,
+            _ => return None,
+        }
+    }
+    Some(parents)
 }
 
 // ── Symlink helper ──────────────────────────────────────────────────────────
@@ -1114,16 +1174,11 @@ fn unpack_tar_entries<R: std::io::Read>(
         // Reject entries that attempt path traversal.
         safe_entry_path(orig_path.as_str())?;
 
-        // Validate symlink/hardlink targets — the tar crate's unpack() will
-        // happily create a symlink to `../../etc/passwd`, which a follow-up
-        // entry can then be extracted through.
-        //
-        // The check runs on the raw path rather than requiring UTF-8: link
-        // targets are arbitrary bytes on unix, and a legitimate archive (GNU
-        // tar's, or rz's own raw-byte symlink entries) can carry a non-UTF-8
-        // target. Traversal only depends on path structure, not encoding.
+        // A hard link target names another entry, so it is held to the same
+        // rules as an entry path.  Symlinks are checked once their destination
+        // is known.
         let entry_type = entry.header().entry_type();
-        if matches!(entry_type, tar::EntryType::Symlink | tar::EntryType::Link)
+        if entry_type == tar::EntryType::Link
             && let Some(target) = entry.link_name()?
             && (target.is_absolute()
                 || target
@@ -1224,6 +1279,14 @@ fn unpack_tar_entries<R: std::io::Read>(
             unpack_hard_link(&entry, output, &dest, opts)?;
             written.insert(dest);
         } else {
+            // Targets are arbitrary bytes, and a legitimate archive can hold
+            // one that is not UTF-8.  A lossy conversion is enough for the
+            // check: it cannot add or remove a `/` or `..`.
+            if entry_type == tar::EntryType::Symlink
+                && let Some(target) = entry.link_name()?
+            {
+                check_symlink_on_disk(output, &dest, &target.to_string_lossy())?;
+            }
             entry.unpack(&dest)?;
             written.insert(dest);
         }
@@ -1322,13 +1385,20 @@ fn unpack_hard_link<R: std::io::Read>(
         )))
     })?;
 
+    let source = output.join(resolved);
+    // Linking to a symlink puts the same relative target in another directory.
+    if fs_err::symlink_metadata(&source).is_ok_and(|m| m.is_symlink()) {
+        let target = fs_err::read_link(&source)?;
+        check_symlink_on_disk(output, dest, &target.to_string_lossy())?;
+    }
+
     // hard_link(2) refuses an existing destination, and unlike the symlink
     // branch tar-rs never retries.  Reaching here with `dest` present means the
     // overwrite guard already cleared us to replace it.
     if fs_err::symlink_metadata(dest).is_ok() {
         fs_err::remove_file(dest)?;
     }
-    fs_err::hard_link(output.join(resolved), dest)?;
+    fs_err::hard_link(source, dest)?;
     Ok(())
 }
 
@@ -1607,6 +1677,15 @@ mod tests {
     fn safe_link_target_rejects_parent_traversal() {
         assert!(safe_link_target("link", "../etc/passwd").is_err());
         assert!(safe_link_target("a/link", "../../etc").is_err());
+        assert!(safe_link_target("a/b/link", "c/../../x").is_err());
+        assert!(safe_link_target("./link", "../x").is_err());
+    }
+
+    #[test]
+    fn safe_link_target_accepts_parents_inside_the_root() {
+        assert!(safe_link_target(".bin/cli", "../pkg/cli.js").is_ok());
+        assert!(safe_link_target("a/b/link", "../../c").is_ok());
+        assert!(safe_link_target("a/link", "./../b").is_ok());
     }
 
     // ── should_extract ───────────────────────────────────────────────────

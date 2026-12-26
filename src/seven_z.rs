@@ -348,7 +348,7 @@ fn extract_entry(
     if let Some(mode) = entry_unix_mode(entry)
         && mode & 0xF000 == 0o120000
     {
-        return extract_symlink_entry(reader, &out_path, &dest_path, opts);
+        return extract_symlink_entry(reader, output, &dest_path, opts);
     }
 
     // If overwriting an existing symlink, remove it first so the new file
@@ -384,15 +384,16 @@ fn extract_entry(
 const MAX_SYMLINK_TARGET: u64 = 8 * 1024;
 
 /// Recreate a 7z symlink entry (content = target path) as a real symlink,
-/// with the same structural target validation the tar and zip paths apply.
-/// Presence at `out_path` is re-checked before removal — the backup branch
-/// may have renamed the original away since the caller's stat.
+/// with the same target validation the tar and zip paths apply.  Whether a file
+/// is in the way is checked again before removal — the backup branch may have
+/// renamed the original away since the caller's stat.
 fn extract_symlink_entry(
     reader: &mut dyn std::io::Read,
-    out_path: &Utf8Path,
+    output: &Utf8Path,
     dest_path: &Utf8Path,
     opts: &DecompressOpts<'_>,
 ) -> Result<bool> {
+    let out_path = &output.join(dest_path);
     let mut target_bytes = Vec::new();
     let read = std::io::copy(
         &mut std::io::Read::take(&mut *reader, MAX_SYMLINK_TARGET),
@@ -407,7 +408,7 @@ fn extract_symlink_entry(
     let target = std::str::from_utf8(&target_bytes)
         .map_err(|_| Error::InvalidUtf8Path(dest_path.to_string()))?;
 
-    crate::filter::safe_link_target(dest_path.as_str(), target)?;
+    crate::filter::check_symlink_on_disk(output, out_path, target)?;
 
     if fs_err::symlink_metadata(out_path).is_ok() {
         fs_err::remove_file(out_path)?;
