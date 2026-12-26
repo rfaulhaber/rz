@@ -502,7 +502,7 @@ pub fn validate_inputs(
 /// Extract matching tar entries to a writer (typically stdout), skipping
 /// directory entries.  Applies include/exclude filters and strip-components.
 pub fn extract_tar_to_writer<R: std::io::Read, W: std::io::Write>(
-    archive: &mut tar::Archive<R>,
+    mut archive: tar::Archive<R>,
     writer: &mut W,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
@@ -555,15 +555,25 @@ pub fn extract_tar_to_writer<R: std::io::Read, W: std::io::Write>(
         let written = std::io::copy(&mut entry, writer)?;
         opts.progress.inc(written);
     }
-    Ok(())
+    finish_stream(archive)
 }
 
 // ── Tar helpers ──────────────────────────────────────────────────────────────
 
+/// Read whatever follows the last entry of a tar archive.
+///
+/// Iteration stops at the zero blocks that end a tar, which leaves the
+/// compressed stream around it unfinished.  The checksum that covers the data
+/// comes after that point, and decoders verify it only when they get there.
+fn finish_stream<R: std::io::Read>(archive: tar::Archive<R>) -> Result<()> {
+    std::io::copy(&mut archive.into_inner(), &mut std::io::sink())?;
+    Ok(())
+}
+
 /// Fully decompress every entry in a tar archive to [`io::sink`], verifying
 /// data integrity beyond what header-only iteration (`list`) provides.
 pub fn verify_tar_entries<R: std::io::Read>(
-    archive: &mut tar::Archive<R>,
+    mut archive: tar::Archive<R>,
     progress: &dyn ProgressReport,
 ) -> Result<()> {
     for entry in archive.entries()? {
@@ -575,7 +585,7 @@ pub fn verify_tar_entries<R: std::io::Read>(
         let written = std::io::copy(&mut entry, &mut std::io::sink())?;
         progress.inc(written);
     }
-    Ok(())
+    finish_stream(archive)
 }
 
 /// Apply reproducibility overrides (mtime, uid, gid, mode) to a tar header.
@@ -786,7 +796,7 @@ pub fn append_inputs<W: std::io::Write>(
 /// Collect entry metadata from a tar archive into a `Vec<Entry>`.
 /// Shared by every tar-based `list` function.
 pub fn list_tar_entries<R: std::io::Read>(
-    archive: &mut tar::Archive<R>,
+    mut archive: tar::Archive<R>,
 ) -> Result<Vec<crate::Entry>> {
     let mut entries = Vec::new();
     for entry in archive.entries()? {
@@ -810,6 +820,7 @@ pub fn list_tar_entries<R: std::io::Read>(
             link_target,
         });
     }
+    finish_stream(archive)?;
     Ok(entries)
 }
 
@@ -864,7 +875,9 @@ impl<R: std::io::Read> std::io::Read for CountingReader<R> {
     }
 }
 
-pub fn count_tar_entries<R: std::io::Read>(archive: &mut tar::Archive<R>) -> Result<(usize, u64)> {
+pub fn count_tar_entries<R: std::io::Read>(
+    mut archive: tar::Archive<R>,
+) -> Result<(usize, u64)> {
     let mut entry_count: usize = 0;
     let mut total_uncompressed: u64 = 0;
     for entry in archive.entries()? {
@@ -874,6 +887,7 @@ pub fn count_tar_entries<R: std::io::Read>(archive: &mut tar::Archive<R>) -> Res
         total_uncompressed = total_uncompressed.saturating_add(entry.header().size()?);
         entry_count = entry_count.saturating_add(1);
     }
+    finish_stream(archive)?;
     Ok((entry_count, total_uncompressed))
 }
 
@@ -898,7 +912,7 @@ fn process_umask() -> u32 {
 /// Extract entries from a tar archive, honouring exclude patterns and
 /// path-component stripping.  Reports progress per entry.
 pub fn unpack_tar_filtered<R: std::io::Read>(
-    archive: &mut tar::Archive<R>,
+    mut archive: tar::Archive<R>,
     output: &Utf8Path,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
@@ -909,7 +923,7 @@ pub fn unpack_tar_filtered<R: std::io::Read>(
     archive.set_preserve_ownerships(opts.same_owner);
 
     let mut deferred_dirs: Vec<DeferredDir> = Vec::new();
-    let walked = unpack_tar_entries(archive, output, opts, &mut deferred_dirs);
+    let walked = unpack_tar_entries(&mut archive, output, opts, &mut deferred_dirs);
 
     // Children before parents (reverse path order), so a directory that ends
     // up read-only is locked down only after everything inside it — and its
@@ -933,7 +947,7 @@ pub fn unpack_tar_filtered<R: std::io::Read>(
     walked?;
     match flush_err {
         Some(e) => Err(e),
-        None => Ok(()),
+        None => finish_stream(archive),
     }
 }
 

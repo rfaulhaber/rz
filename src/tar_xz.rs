@@ -110,8 +110,8 @@ pub fn compress_to_writer<W: std::io::Write>(
 // ── Decompress ────────────────────────────────────────────────────────────────
 
 pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>) -> Result<()> {
-    let mut archive = open_archive(input)?;
-    filter::unpack_tar_filtered(&mut archive, output, opts)?;
+    let archive = open_archive(input)?;
+    filter::unpack_tar_filtered(archive, output, opts)?;
     Ok(())
 }
 
@@ -121,9 +121,9 @@ pub fn decompress_from_reader<R: std::io::Read>(
     output: &Utf8Path,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
-    let decoder = xz2::read::XzDecoder::new(BufReader::new(reader));
-    let mut archive = tar::Archive::new(decoder);
-    filter::unpack_tar_filtered(&mut archive, output, opts)?;
+    let decoder = xz2::read::XzDecoder::new_multi_decoder(BufReader::new(reader));
+    let archive = tar::Archive::new(decoder);
+    filter::unpack_tar_filtered(archive, output, opts)?;
     Ok(())
 }
 
@@ -134,8 +134,8 @@ pub fn decompress_from_reader<R: std::io::Read>(
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
     let decoder = lzma_rust2::XzReader::new(BufReader::new(reader), true);
-    let mut archive = tar::Archive::new(decoder);
-    filter::unpack_tar_filtered(&mut archive, output, opts)?;
+    let archive = tar::Archive::new(decoder);
+    filter::unpack_tar_filtered(archive, output, opts)?;
     Ok(())
 }
 
@@ -146,8 +146,8 @@ pub fn decompress_to_writer<W: std::io::Write>(
     writer: &mut W,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
-    let mut archive = open_archive(input)?;
-    filter::extract_tar_to_writer(&mut archive, writer, opts)
+    let archive = open_archive(input)?;
+    filter::extract_tar_to_writer(archive, writer, opts)
 }
 
 #[cfg(feature = "xz2")]
@@ -156,9 +156,9 @@ pub fn decompress_reader_to_writer<R: std::io::Read, W: std::io::Write>(
     writer: &mut W,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
-    let decoder = xz2::read::XzDecoder::new(BufReader::new(reader));
-    let mut archive = tar::Archive::new(decoder);
-    filter::extract_tar_to_writer(&mut archive, writer, opts)
+    let decoder = xz2::read::XzDecoder::new_multi_decoder(BufReader::new(reader));
+    let archive = tar::Archive::new(decoder);
+    filter::extract_tar_to_writer(archive, writer, opts)
 }
 
 #[cfg(not(feature = "xz2"))]
@@ -168,28 +168,28 @@ pub fn decompress_reader_to_writer<R: std::io::Read, W: std::io::Write>(
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
     let decoder = lzma_rust2::XzReader::new(BufReader::new(reader), true);
-    let mut archive = tar::Archive::new(decoder);
-    filter::extract_tar_to_writer(&mut archive, writer, opts)
+    let archive = tar::Archive::new(decoder);
+    filter::extract_tar_to_writer(archive, writer, opts)
 }
 
 // ── Test ──────────────────────────────────────────────────────────────────────
 
 pub fn test(input: &Utf8Path, progress: &dyn crate::progress::ProgressReport) -> Result<()> {
-    let mut archive = open_archive(input)?;
-    filter::verify_tar_entries(&mut archive, progress)
+    let archive = open_archive(input)?;
+    filter::verify_tar_entries(archive, progress)
 }
 
 // ── List ──────────────────────────────────────────────────────────────────────
 
 pub fn list(input: &Utf8Path) -> Result<Vec<Entry>> {
-    let mut archive = open_archive(input)?;
-    filter::list_tar_entries(&mut archive)
+    let archive = open_archive(input)?;
+    filter::list_tar_entries(archive)
 }
 
 /// List entries from an arbitrary reader (e.g. stdin).
 pub fn list_from_reader<R: std::io::Read>(reader: R) -> Result<Vec<Entry>> {
-    let mut archive = archive_from_reader(reader);
-    filter::list_tar_entries(&mut archive)
+    let archive = archive_from_reader(reader);
+    filter::list_tar_entries(archive)
 }
 
 /// Verify entries from an arbitrary reader (e.g. stdin).
@@ -197,8 +197,8 @@ pub fn test_from_reader<R: std::io::Read>(
     reader: R,
     progress: &dyn crate::progress::ProgressReport,
 ) -> Result<()> {
-    let mut archive = archive_from_reader(reader);
-    filter::verify_tar_entries(&mut archive, progress)
+    let archive = archive_from_reader(reader);
+    filter::verify_tar_entries(archive, progress)
 }
 
 // ── Info ──────────────────────────────────────────────────────────────────────
@@ -206,8 +206,8 @@ pub fn test_from_reader<R: std::io::Read>(
 pub fn info(input: &Utf8Path) -> Result<ArchiveInfo> {
     let compressed_size = fs_err::metadata(input)?.len();
 
-    let mut archive = open_archive(input)?;
-    let (entry_count, total_uncompressed) = filter::count_tar_entries(&mut archive)?;
+    let archive = open_archive(input)?;
+    let (entry_count, total_uncompressed) = filter::count_tar_entries(archive)?;
 
     Ok(ArchiveInfo {
         format: "tar-xz",
@@ -226,9 +226,9 @@ pub fn info(input: &Utf8Path) -> Result<ArchiveInfo> {
 pub fn info_from_reader<R: std::io::Read>(reader: R) -> Result<ArchiveInfo> {
     let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let counting = filter::CountingReader::new(reader, std::sync::Arc::clone(&counter));
-    let decoder = xz2::read::XzDecoder::new(BufReader::new(counting));
-    let mut archive = tar::Archive::new(decoder);
-    let (entry_count, total_uncompressed) = filter::count_tar_entries(&mut archive)?;
+    let decoder = xz2::read::XzDecoder::new_multi_decoder(BufReader::new(counting));
+    let archive = tar::Archive::new(decoder);
+    let (entry_count, total_uncompressed) = filter::count_tar_entries(archive)?;
 
     Ok(ArchiveInfo {
         format: "tar-xz",
@@ -248,8 +248,8 @@ pub fn info_from_reader<R: std::io::Read>(reader: R) -> Result<ArchiveInfo> {
     let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let counting = filter::CountingReader::new(reader, std::sync::Arc::clone(&counter));
     let decoder = lzma_rust2::XzReader::new(BufReader::new(counting), true);
-    let mut archive = tar::Archive::new(decoder);
-    let (entry_count, total_uncompressed) = filter::count_tar_entries(&mut archive)?;
+    let archive = tar::Archive::new(decoder);
+    let (entry_count, total_uncompressed) = filter::count_tar_entries(archive)?;
 
     Ok(ArchiveInfo {
         format: "tar-xz",
@@ -267,7 +267,7 @@ pub fn info_from_reader<R: std::io::Read>(reader: R) -> Result<ArchiveInfo> {
 fn archive_from_reader<R: std::io::Read>(
     reader: R,
 ) -> tar::Archive<xz2::read::XzDecoder<BufReader<R>>> {
-    tar::Archive::new(xz2::read::XzDecoder::new(BufReader::new(reader)))
+    tar::Archive::new(xz2::read::XzDecoder::new_multi_decoder(BufReader::new(reader)))
 }
 
 #[cfg(not(feature = "xz2"))]
@@ -284,7 +284,7 @@ fn open_archive(
 ) -> Result<tar::Archive<xz2::read::XzDecoder<BufReader<fs_err::File>>>> {
     let file = fs_err::File::open(input)?;
     let buf = BufReader::new(file);
-    let decoder = xz2::read::XzDecoder::new(buf);
+    let decoder = xz2::read::XzDecoder::new_multi_decoder(buf);
     Ok(tar::Archive::new(decoder))
 }
 

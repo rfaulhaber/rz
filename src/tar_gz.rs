@@ -2,13 +2,13 @@ use std::io::{self, BufReader, BufWriter};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use flate2::Compression;
-use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use rayon::iter::ParallelIterator;
 use rayon::slice::ParallelSlice;
 
 use crate::error::Result;
 use crate::filter;
+use crate::member_reader::GzReader;
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 /// Block size for parallel gzip compression (1 MiB).
@@ -126,9 +126,9 @@ pub fn decompress_from_reader<R: std::io::Read>(
     output: &Utf8Path,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
-    let gz = MultiGzDecoder::new(reader);
-    let mut archive = tar::Archive::new(gz);
-    filter::unpack_tar_filtered(&mut archive, output, opts)?;
+    let gz = GzReader::new(reader);
+    let archive = tar::Archive::new(gz);
+    filter::unpack_tar_filtered(archive, output, opts)?;
     Ok(())
 }
 
@@ -149,9 +149,9 @@ pub fn decompress_reader_to_writer<R: std::io::Read, W: std::io::Write>(
     writer: &mut W,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
-    let gz = MultiGzDecoder::new(reader);
-    let mut archive = tar::Archive::new(gz);
-    filter::extract_tar_to_writer(&mut archive, writer, opts)
+    let gz = GzReader::new(reader);
+    let archive = tar::Archive::new(gz);
+    filter::extract_tar_to_writer(archive, writer, opts)
 }
 
 // ── Test ──────────────────────────────────────────────────────────────────────
@@ -159,9 +159,9 @@ pub fn decompress_reader_to_writer<R: std::io::Read, W: std::io::Write>(
 pub fn test(input: &Utf8Path, progress: &dyn crate::progress::ProgressReport) -> Result<()> {
     let file = fs_err::File::open(input)?;
     let buf = BufReader::new(file);
-    let gz = MultiGzDecoder::new(buf);
-    let mut archive = tar::Archive::new(gz);
-    filter::verify_tar_entries(&mut archive, progress)
+    let gz = GzReader::new(buf);
+    let archive = tar::Archive::new(gz);
+    filter::verify_tar_entries(archive, progress)
 }
 
 // ── List ──────────────────────────────────────────────────────────────────────
@@ -169,16 +169,16 @@ pub fn test(input: &Utf8Path, progress: &dyn crate::progress::ProgressReport) ->
 pub fn list(input: &Utf8Path) -> Result<Vec<Entry>> {
     let file = fs_err::File::open(input)?;
     let buf = BufReader::new(file);
-    let gz = MultiGzDecoder::new(buf);
-    let mut archive = tar::Archive::new(gz);
-    filter::list_tar_entries(&mut archive)
+    let gz = GzReader::new(buf);
+    let archive = tar::Archive::new(gz);
+    filter::list_tar_entries(archive)
 }
 
 /// List entries from an arbitrary reader (e.g. stdin).
 pub fn list_from_reader<R: std::io::Read>(reader: R) -> Result<Vec<Entry>> {
-    let gz = MultiGzDecoder::new(reader);
-    let mut archive = tar::Archive::new(gz);
-    filter::list_tar_entries(&mut archive)
+    let gz = GzReader::new(reader);
+    let archive = tar::Archive::new(gz);
+    filter::list_tar_entries(archive)
 }
 
 /// Verify entries from an arbitrary reader (e.g. stdin).
@@ -186,9 +186,9 @@ pub fn test_from_reader<R: std::io::Read>(
     reader: R,
     progress: &dyn crate::progress::ProgressReport,
 ) -> Result<()> {
-    let gz = MultiGzDecoder::new(reader);
-    let mut archive = tar::Archive::new(gz);
-    filter::verify_tar_entries(&mut archive, progress)
+    let gz = GzReader::new(reader);
+    let archive = tar::Archive::new(gz);
+    filter::verify_tar_entries(archive, progress)
 }
 
 // ── Info ──────────────────────────────────────────────────────────────────────
@@ -198,9 +198,9 @@ pub fn info(input: &Utf8Path) -> Result<ArchiveInfo> {
 
     let file = fs_err::File::open(input)?;
     let buf = BufReader::new(file);
-    let gz = MultiGzDecoder::new(buf);
-    let mut archive = tar::Archive::new(gz);
-    let (entry_count, total_uncompressed) = filter::count_tar_entries(&mut archive)?;
+    let gz = GzReader::new(buf);
+    let archive = tar::Archive::new(gz);
+    let (entry_count, total_uncompressed) = filter::count_tar_entries(archive)?;
 
     Ok(ArchiveInfo {
         format: "tar-gz",
@@ -218,9 +218,9 @@ pub fn info(input: &Utf8Path) -> Result<ArchiveInfo> {
 pub fn info_from_reader<R: std::io::Read>(reader: R) -> Result<ArchiveInfo> {
     let counter = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let counting = filter::CountingReader::new(reader, std::sync::Arc::clone(&counter));
-    let gz = MultiGzDecoder::new(counting);
-    let mut archive = tar::Archive::new(gz);
-    let (entry_count, total_uncompressed) = filter::count_tar_entries(&mut archive)?;
+    let gz = GzReader::new(counting);
+    let archive = tar::Archive::new(gz);
+    let (entry_count, total_uncompressed) = filter::count_tar_entries(archive)?;
 
     Ok(ArchiveInfo {
         format: "tar-gz",

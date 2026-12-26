@@ -424,19 +424,15 @@ fn open_tar_reader(archive: &Utf8Path, fmt: Format) -> Result<Box<dyn Read>> {
     let buf = BufReader::new(file);
     match fmt {
         Format::Tar => Ok(Box::new(buf)),
-        Format::TarGz => Ok(Box::new(flate2::read::MultiGzDecoder::new(buf))),
+        Format::TarGz => Ok(Box::new(crate::member_reader::GzReader::new(buf))),
         // Must use the multi-frame decoder: `tar_zst::compress` emits one
         // independent zstd frame per 1 MiB chunk, so a single-frame decoder
         // here would stop at the first frame and silently truncate the archive
         // during the read-rewrite.
         Format::TarZst => Ok(Box::new(crate::tar_zst::MultiFrameDecoder::new(buf)?)),
         Format::TarXz => xz_read(buf),
-        // MultiBzDecoder for the same reason as MultiGzDecoder above:
-        // pbzip2/lbzip2 output is a train of independent streams, and the
-        // single-stream decoder would silently truncate the read-rewrite at
-        // the first stream boundary.
         #[cfg(feature = "bzip2")]
-        Format::TarBz2 => Ok(Box::new(bzip2::read::MultiBzDecoder::new(buf))),
+        Format::TarBz2 => Ok(Box::new(crate::member_reader::BzReader::new(buf))),
         #[cfg(not(feature = "bzip2"))]
         Format::TarBz2 => Err(Error::FormatFeatureDisabled {
             format: fmt.to_string(),
@@ -451,7 +447,7 @@ fn open_tar_reader(archive: &Utf8Path, fmt: Format) -> Result<Box<dyn Read>> {
 
 #[cfg(feature = "xz2")]
 fn xz_read(buf: BufReader<fs_err::File>) -> Result<Box<dyn Read>> {
-    Ok(Box::new(xz2::read::XzDecoder::new(buf)))
+    Ok(Box::new(xz2::read::XzDecoder::new_multi_decoder(buf)))
 }
 
 #[cfg(not(feature = "xz2"))]
