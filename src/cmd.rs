@@ -368,7 +368,7 @@ pub enum Command {
     /// Uncompressed tar and zip support in-place append (fast).  Compressed
     /// tar formats (tar.gz, tar.zst, tar.xz, tar.bz2) are rewritten to a new
     /// file under the same path, since their compression layer cannot be
-    /// patched in place.  7z is not supported.
+    /// patched in place.  7z and encrypted zip archives are not supported.
     #[command(alias = "r")]
     Append {
         /// Existing archive

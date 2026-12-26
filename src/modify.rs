@@ -856,6 +856,16 @@ fn zip_index(archive: &Utf8Path) -> Result<HashMap<String, u64>> {
     Ok(idx)
 }
 
+fn zip_has_encrypted_entries(archive: &Utf8Path) -> Result<bool> {
+    let mut archive = zip::ZipArchive::new(fs_err::File::open(archive)?)?;
+    for i in 0..archive.len() {
+        if archive.by_index_raw(i)?.encrypted() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// An entry the append/update walk decided to write, resolved before the
 /// output is opened so the rewrite knows which archived names it supersedes.
 enum PlannedZipEntry {
@@ -902,6 +912,10 @@ fn zip_append(
     mode: AppendMode,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
+    if zip_has_encrypted_entries(archive)? {
+        return Err(Error::AppendToEncrypted(archive.to_owned()));
+    }
+
     let archive_idx = if mode == AppendMode::Update {
         Some(zip_index(archive)?)
     } else {
