@@ -45,13 +45,22 @@
         formatter = pkgs.alejandra;
 
         packages = let
+          # The compiler in nixpkgs lags behind stable, which CI and the dev
+          # shell follow.
+          toolchain = pkgs.rust-bin.stable.latest.minimal;
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = toolchain;
+            rustc = toolchain;
+          };
           buildRz = features:
-            pkgs.rustPlatform.buildRustPackage {
+            rustPlatform.buildRustPackage {
               inherit features;
               pname = projectName;
               version = let file = builtins.fromTOML (builtins.readFile ./Cargo.toml); in file.package.version;
               src = ./.;
               cargoLock.lockFile = ./Cargo.lock;
+              nativeBuildInputs = [pkgs.pkg-config];
+              buildInputs = [pkgs.zstd];
             };
           features = ["xz2" "bzip2"];
           combinations = list:
