@@ -1357,21 +1357,24 @@ fn run_convert(
 /// tars (and tar-rs's extractor writes such entries back as mtime 1, so
 /// skipping would leave the drift in place).  For formats where 0 means
 /// "unrecorded" (7z without dates) the entry deterministically becomes epoch
-/// rather than the conversion wall-clock.  Entries missing on disk are
-/// skipped.  Symlinks get `set_symlink_file_times` so the link itself is
-/// stamped, not its target.  Setting a child's mtime does not touch its
-/// parent directory's, so ordering is irrelevant here.
+/// rather than the conversion wall-clock.  Entries missing on disk, or whose
+/// mtime the platform cannot represent, are skipped.  Symlinks get
+/// `set_times_nofollow` so the link itself is stamped, not its target.
+/// Setting a child's mtime does not touch its parent directory's, so ordering
+/// is irrelevant here.
 fn restore_entry_mtimes(tmp_dir: &Utf8Path, entries: &[rz_archive::Entry]) -> Result<()> {
     for entry in entries {
         let path = tmp_dir.join(entry.path.as_str().trim_end_matches('/'));
         let Ok(meta) = fs_err::symlink_metadata(&path) else {
             continue;
         };
-        let ft = filetime::FileTime::from_unix_time(entry.mtime as i64, 0);
+        let Some(times) = filter::file_times(entry.mtime) else {
+            continue;
+        };
         if meta.file_type().is_symlink() {
-            let _ = filetime::set_symlink_file_times(path.as_std_path(), ft, ft);
+            let _ = fs_err::set_times_nofollow(&path, times);
         } else {
-            filetime::set_file_times(path.as_std_path(), ft, ft)?;
+            fs_err::set_times(&path, times)?;
         }
     }
     Ok(())

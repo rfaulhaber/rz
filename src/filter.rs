@@ -1348,8 +1348,9 @@ fn apply_deferred_dir(dir: &DeferredDir, opts: &DecompressOpts<'_>) -> Result<()
     if let Some(mtime) = dir.mtime {
         // Best-effort, like the file-side mtime restoration elsewhere: a
         // filesystem that refuses timestamps must not fail the extraction.
-        let ft = filetime::FileTime::from_unix_time(mtime as i64, 0);
-        let _ = filetime::set_file_times(dir.dest.as_std_path(), ft, ft);
+        if let Some(times) = file_times(mtime) {
+            let _ = fs_err::set_times(&dir.dest, times);
+        }
     }
     Ok(())
 }
@@ -1435,6 +1436,18 @@ fn fs_mtime_secs(meta: &std::fs::Metadata) -> i64 {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Access and modification times both set to `mtime` (unix seconds), or `None`
+/// when the platform cannot represent it.  Archive headers are untrusted, and
+/// plain `SystemTime` addition panics on overflow.
+pub fn file_times(mtime: u64) -> Option<std::fs::FileTimes> {
+    let time = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(mtime))?;
+    Some(
+        std::fs::FileTimes::new()
+            .set_accessed(time)
+            .set_modified(time),
+    )
 }
 
 /// Returns `true` when the file at `path` has an mtime >= the given unix
@@ -1553,6 +1566,15 @@ mod tests {
     use camino::Utf8Path;
 
     use super::*;
+
+    // ── file_times ───────────────────────────────────────────────────────
+
+    #[test]
+    fn file_times_rejects_mtime_beyond_system_time() {
+        assert!(file_times(u64::MAX).is_none());
+        assert!(file_times(0).is_some());
+        assert!(file_times(1_700_000_000).is_some());
+    }
 
     // ── strip_components ─────────────────────────────────────────────────
 
