@@ -54,7 +54,7 @@
           };
           buildRz = features:
             rustPlatform.buildRustPackage {
-              inherit features;
+              buildFeatures = features;
               pname = projectName;
               version = let file = builtins.fromTOML (builtins.readFile ./Cargo.toml); in file.package.version;
               src = ./.;
