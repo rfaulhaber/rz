@@ -146,3 +146,74 @@ fn hard_link_target_follows_strip_components() -> TestResult {
     );
     Ok(())
 }
+
+/// Append a file (`Ok`) or a hard link to another entry (`Err`).
+#[cfg(unix)]
+fn build_tar(archive: &Utf8Path, entries: &[(&str, Result<&str, &str>)]) -> TestResult {
+    let mut builder = tar::Builder::new(fs_err::File::create(archive)?);
+    for (name, content) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(0o644);
+        match content {
+            Ok(body) => {
+                header.set_entry_type(tar::EntryType::Regular);
+                header.set_size(body.len() as u64);
+                builder.append_data(&mut header, name, body.as_bytes())?;
+            }
+            Err(target) => {
+                header.set_entry_type(tar::EntryType::Link);
+                header.set_size(0);
+                builder.append_link(&mut header, name, target)?;
+            }
+        }
+    }
+    builder.finish()?;
+    Ok(())
+}
+
+/// Flattening can give a link the name of the file it links to.
+#[cfg(unix)]
+#[test]
+fn a_link_flattened_onto_its_target_keeps_the_file() -> TestResult {
+    let (_guard, tmp) = temp_utf8_dir()?;
+    let archive = tmp.join("a.tar");
+    build_tar(&archive, &[("a/f", Ok("content")), ("b/f", Err("a/f"))])?;
+
+    for overwrite in [&[][..], &["--force"], &["--backup"]] {
+        let output = Command::new(rz_archive_bin())
+            .current_dir(&tmp)
+            .args(["d", "a.tar", "-j"])
+            .args(overwrite)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{overwrite:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs_err::read_to_string(tmp.join("f"))?, "content");
+    }
+    Ok(())
+}
+
+/// Without its target the link has nothing to stand for, and a file that was
+/// there before the extraction must not be passed off as its content.
+#[cfg(unix)]
+#[test]
+fn a_flattened_link_without_its_target_is_an_error() -> TestResult {
+    let (_guard, tmp) = temp_utf8_dir()?;
+    let archive = tmp.join("a.tar");
+    build_tar(&archive, &[("a/f", Ok("content")), ("b/f", Err("a/f"))])?;
+
+    let extract = || {
+        Command::new(rz_archive_bin())
+            .current_dir(&tmp)
+            .args(["d", "a.tar", "-j", "--force", "--exclude", "a"])
+            .output()
+    };
+    assert!(!extract()?.status.success());
+
+    fs_err::write(tmp.join("f"), "older")?;
+    assert!(!extract()?.status.success());
+    assert_eq!(fs_err::read_to_string(tmp.join("f"))?, "older");
+    Ok(())
+}

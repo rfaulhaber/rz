@@ -22,13 +22,16 @@ pub enum Error {
     InvalidUtf8Path(String),
 
     #[error("7z: {0}")]
-    SevenZ(#[from] sevenz_rust2::Error),
+    SevenZ(#[source] sevenz_rust2::Error),
 
     #[error("zip: {0}")]
     Zip(#[from] zip::result::ZipError),
 
     #[error("invalid exclude pattern: {0}")]
     InvalidExcludePattern(String),
+
+    #[error("no entry matches {0}")]
+    NoMatchingEntry(String),
 
     #[error("file already exists: {0} (use --force to overwrite)")]
     FileExists(Utf8PathBuf),
@@ -94,6 +97,16 @@ pub enum Error {
     },
 
     #[error(
+        "`{first}` and `{second}` would both be stored as `{name}`; compress them \
+         separately, or archive a directory that contains both"
+    )]
+    DuplicateInputName {
+        name: String,
+        first: Utf8PathBuf,
+        second: Utf8PathBuf,
+    },
+
+    #[error(
         "no readable inputs (all paths were missing, unreadable, or excluded); \
          refusing to write an empty archive"
     )]
@@ -132,4 +145,13 @@ pub enum Error {
         format: String,
         feature: &'static str,
     },
+}
+
+impl From<sevenz_rust2::Error> for Error {
+    fn from(e: sevenz_rust2::Error) -> Self {
+        match e {
+            sevenz_rust2::Error::PasswordRequired => Self::PasswordRequired,
+            e => Self::SevenZ(e),
+        }
+    }
 }

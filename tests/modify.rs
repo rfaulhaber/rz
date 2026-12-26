@@ -67,7 +67,7 @@ fn list_names(archive: &Utf8Path, fmt: Format) -> RzResult<Vec<String>> {
             ));
         }
         Format::Zip => rz_archive::zip::list(archive)?,
-        Format::SevenZ => rz_archive::seven_z::list(archive)?,
+        Format::SevenZ => rz_archive::seven_z::list(archive, None)?,
     };
     let mut names: Vec<String> = entries.iter().map(|e| e.path.to_string()).collect();
     names.sort();

@@ -190,8 +190,8 @@ const FORMATS: &[FormatDesc] = &[
         filename: "test.7z",
         compress: seven_z::compress,
         decompress: seven_z::decompress,
-        list: seven_z::list,
-        info: seven_z::info,
+        list: |input| seven_z::list(input, None),
+        info: |input| seven_z::info(input, None),
         test: seven_z_test_bench,
     },
 ];

@@ -419,21 +419,21 @@ fn sparse_tar_append_preserves_the_sparse_entry() -> TestResult {
 }
 
 #[test]
-fn sparse_tar_remove_nomatch_is_byte_identical() -> TestResult {
+fn sparse_tar_remove_copies_the_other_entries_verbatim() -> TestResult {
     let (_g, tmp) = temp_utf8_dir()?;
     let archive = tmp.join("sparse.tar");
     write_sparse_tar(&archive)?;
     let before = fs_err::read(&archive)?;
 
-    let out = run(&["remove", archive.as_str(), "nomatch"])?;
-    assert!(
-        out.status.success(),
-        "no-match remove must succeed: {}",
-        stderr_of(&out),
-    );
+    // `plain.txt` is the last entry: a header and one block of data, before the
+    // two blocks that end the archive.
+    let out = run(&["remove", archive.as_str(), "plain.txt"])?;
+    assert!(out.status.success(), "remove failed: {}", stderr_of(&out));
+    let mut expected = before[..before.len() - 4 * 512].to_vec();
+    expected.resize(expected.len() + 2 * 512, 0);
     assert_eq!(
         fs_err::read(&archive)?,
-        before,
+        expected,
         "raw group copying must reproduce the archive byte-for-byte",
     );
     assert!(!tmp_sibling(&archive).exists());

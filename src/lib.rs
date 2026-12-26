@@ -2,6 +2,7 @@ use camino::Utf8PathBuf;
 use globset::GlobSet;
 use serde::Serialize;
 
+use crate::filter::NamedPaths;
 use crate::output::FileId;
 use crate::progress::{NoProgress, ProgressReport};
 
@@ -89,8 +90,13 @@ pub struct DecompressOpts<'a> {
     pub keep_newer: bool,
     pub no_directory: bool,
     pub strip_components: u32,
+    /// Extract only entries that match one of these or one of `paths`, unless
+    /// both are empty.
     pub includes: GlobSet,
     pub excludes: GlobSet,
+    /// Like `includes`, but each of these is expected to match something:
+    /// [`NamedPaths::check`] tells afterwards.
+    pub paths: NamedPaths,
     pub backup_suffix: Option<String>,
     pub preserve_permissions: bool,
     /// Restore owner/group on extracted entries (tar-family only).
@@ -148,6 +154,7 @@ impl DecompressOpts<'_> {
             strip_components,
             includes,
             excludes,
+            paths: NamedPaths::default(),
             backup_suffix: None,
             preserve_permissions: false,
             same_owner: false,

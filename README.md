@@ -124,7 +124,7 @@ rz decompress mydir.tar.gz --exclude-from .archiveignore
 
 # Extract only matching files (--include glob or positional paths)
 rz decompress project.tar.gz --include '*.rs'
-rz decompress release.tar.gz src/main.rs
+rz decompress release.tar.gz src/main.rs src/deep/
 
 # Extract a file to stdout
 rz decompress release.tar.gz -O config.toml
@@ -170,6 +170,10 @@ rz decompress project.tar.gz --rename src/=lib/ --prefix v2
 # Short alias
 rz d mydir.tar.gz
 ```
+
+A path that matches nothing in the archive is an error, although everything else is still extracted. `--include` is a filter and may match nothing.
+
+A pattern without a `/`, such as `target`, matches at any depth, and one with a `/` starts at the top of the archive. This also applies to `--exclude`. A trailing slash makes no difference: `target/` is the same as `target`.
 
 ### Convert
 

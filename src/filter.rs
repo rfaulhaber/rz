@@ -1,6 +1,7 @@
 use std::io::BufRead;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -14,15 +15,92 @@ use crate::{CompressOpts, DecompressOpts};
 /// must match at least one include pattern.  Excludes are always applied
 /// afterward.
 pub fn should_extract(path: &str, includes: &GlobSet, excludes: &GlobSet) -> bool {
-    let clean = path.trim_end_matches('/');
-    if !includes.is_empty() && !includes.is_match(clean) {
-        return false;
-    }
-    if !excludes.is_empty() && excludes.is_match(clean) {
-        return false;
-    }
-    true
+    (includes.is_empty() || matches(includes, path)) && !matches(excludes, path)
 }
+
+/// Returns `true` when `opts` select the entry `name` for extraction, as far as
+/// its name goes.  Takes note of the `opts.paths` it matches.
+pub fn is_selected(name: &str, opts: &DecompressOpts<'_>) -> bool {
+    let named = opts.paths.find(name);
+    let included = named
+        || matches(&opts.includes, name)
+        || (opts.includes.is_empty() && opts.paths.is_empty());
+    included && !matches(&opts.excludes, name)
+}
+
+/// Match an entry name against patterns from [`build_glob_set`].
+pub fn matches(patterns: &GlobSet, name: &str) -> bool {
+    !patterns.is_empty() && patterns.is_match(plain_name(name))
+}
+
+/// Strip what makes no difference to which file a name stands for: `./` at the
+/// start, which some tools put on every entry, and the `/` that marks a
+/// directory.
+fn plain_name(name: &str) -> &str {
+    let mut plain = name.trim_end_matches('/');
+    while let Some(rest) = plain.strip_prefix("./") {
+        plain = rest.trim_start_matches('/');
+    }
+    plain
+}
+
+/// Paths or patterns that the user named and expects to be in the archive.
+#[derive(Default)]
+pub struct NamedPaths {
+    paths: Vec<String>,
+    globs: GlobSet,
+    /// Whether an entry has matched, for each of `paths`.  Atomic because
+    /// extraction options are shared between threads.
+    found: Vec<AtomicBool>,
+}
+
+impl NamedPaths {
+    pub fn new(paths: Vec<String>) -> Result<Self> {
+        Ok(Self {
+            globs: build_glob_set(&paths)?,
+            found: paths.iter().map(|_| AtomicBool::new(false)).collect(),
+            paths,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    /// Returns `true` when `name` matches one of the paths, and takes note of
+    /// every one it matches.
+    pub fn find(&self, name: &str) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let matching = self.globs.matches(plain_name(name));
+        for glob in &matching {
+            if let Some(found) = self.found.get(glob / GLOBS_PER_PATTERN) {
+                found.store(true, Ordering::Relaxed);
+            }
+        }
+        !matching.is_empty()
+    }
+
+    /// Report the paths that no entry has matched.
+    pub fn check(&self) -> Result<()> {
+        let missing: Vec<String> = self
+            .paths
+            .iter()
+            .zip(&self.found)
+            .filter(|(_, found)| !found.load(Ordering::Relaxed))
+            .map(|(path, _)| format!("`{path}`"))
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::NoMatchingEntry(missing.join(", ")))
+        }
+    }
+}
+
+/// How many globs [`build_glob_set`] adds for each pattern.
+const GLOBS_PER_PATTERN: usize = 2;
 
 /// Build a [`GlobSet`] from glob patterns (used for both include and exclude
 /// rules — semantics are identical, only the caller's interpretation differs).
@@ -31,16 +109,27 @@ pub fn should_extract(path: &str, includes: &GlobSet, excludes: &GlobSet) -> boo
 /// directory depth (matching `tar --exclude` behaviour).  Each pattern also
 /// generates a `<pattern>/**` variant so that matching a directory name also
 /// matches everything inside it.
+///
+/// A trailing slash is ignored.  So is a leading `./`, except that such a
+/// pattern matches only at the top, like others with a `/`.  `.` matches
+/// everything.
+///
+/// The result has to be matched through [`matches`], which prepares names the
+/// same way.
 pub fn build_glob_set(patterns: &[String]) -> Result<GlobSet> {
     if patterns.is_empty() {
         return Ok(GlobSet::empty());
     }
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
-        let effective = if pattern.contains('/') {
-            pattern.clone()
-        } else {
-            format!("**/{pattern}")
+        let trimmed = match pattern.trim_end_matches('/') {
+            "" => pattern,
+            trimmed => trimmed,
+        };
+        let effective = match plain_name(trimmed) {
+            "." => "**".to_owned(),
+            plain if trimmed.contains('/') => plain.to_owned(),
+            plain => format!("**/{plain}"),
         };
         let glob = GlobBuilder::new(&effective)
             .literal_separator(true)
@@ -169,17 +258,34 @@ fn normalize_rel_path(p: &Utf8Path) -> Utf8PathBuf {
 
 /// Build an `ignore::Walk` iterator that respects `.gitignore` rules.
 ///
+/// Inside a repository these are the rules git would use, including those from
+/// directories between `dir` and the top of the repository.  Elsewhere only
+/// `.gitignore` files in `dir` and below count: nothing says how far up to look,
+/// and a home directory kept in git often ignores everything.
+///
 /// This is the single source of truth for VCS-aware walking configuration.
 /// Used by tar compress, zip compress, 7z compress, and dry-run collection.
 pub fn vcs_walker(dir: &Utf8Path, follow_symlinks: bool) -> ignore::Walk {
+    let in_repository = is_in_repository(dir);
     ignore::WalkBuilder::new(dir.as_std_path())
         .standard_filters(false)
+        .parents(in_repository)
+        .require_git(in_repository)
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
         .follow_links(follow_symlinks)
         .sort_by_file_name(|a, b| a.cmp(b))
         .build()
+}
+
+/// Returns `true` when `dir` or a directory above it is the top of a repository.
+fn is_in_repository(dir: &Utf8Path) -> bool {
+    // The same markers the `ignore` crate looks for.
+    dir.canonicalize_utf8().is_ok_and(|dir| {
+        dir.ancestors()
+            .any(|dir| dir.join(".git").exists() || dir.join(".jj").exists())
+    })
 }
 
 // ── Shared directory walker ────────────────────────────────────────────────
@@ -270,7 +376,7 @@ where
             .ok_or_else(|| Error::InvalidUtf8Path(entry_path.display().to_string()))?;
         let archive_name = format!("{prefix}/{file_name}");
 
-        if excludes.is_match(&archive_name) {
+        if matches(excludes, &archive_name) {
             continue;
         }
 
@@ -332,7 +438,7 @@ where
             .ok_or_else(|| Error::InvalidUtf8Path(relative.display().to_string()))?;
         let archive_name = format!("{prefix}/{rel_str}");
 
-        if excludes.is_match(&archive_name) {
+        if matches(excludes, &archive_name) {
             continue;
         }
 
@@ -541,6 +647,9 @@ fn stat_input_raw(path: &Utf8Path, follow_symlinks: bool) -> std::io::Result<std
 ///   - warned to stderr and skipped (when `opts.ignore_failed_read` is set).
 /// - Inputs that are the output archive itself are warned about and skipped,
 ///   so that `rz compress * -o out.tar` can be repeated.
+/// - An input given twice is kept once.  Different inputs that would be stored
+///   under the same name are reported as [`Error::DuplicateInputName`], because
+///   only one of them would survive extraction.
 /// - If no inputs survive validation, returns [`Error::NoReadableInputs`]
 ///   so we never write an empty archive.
 ///
@@ -551,12 +660,14 @@ pub fn validate_inputs(
     inputs: &[Utf8PathBuf],
     opts: &CompressOpts<'_>,
 ) -> Result<Vec<Utf8PathBuf>> {
+    use std::collections::hash_map::Entry;
     use std::io::Write;
 
     let mut valid = Vec::with_capacity(inputs.len());
+    let mut names = std::collections::HashMap::new();
     for input in inputs {
         let name = input.file_name().unwrap_or(input.as_str());
-        if opts.excludes.is_match(name) {
+        if matches(&opts.excludes, name) {
             continue;
         }
         match stat_input_raw(input, opts.follow_symlinks) {
@@ -568,7 +679,27 @@ pub fn validate_inputs(
                     crate::progress::escape_entry_name(input.as_str()),
                 );
             }
-            Ok(_) => valid.push(input.clone()),
+            Ok(_) => {
+                // Collecting the components makes `.` and `./` equal.
+                let name: Utf8PathBuf = Utf8Path::new(&input_base_name(input)?)
+                    .components()
+                    .collect();
+                match names.entry(name) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(input);
+                        valid.push(input.clone());
+                    }
+                    Entry::Occupied(entry) => {
+                        if locate_input(entry.get())? != locate_input(input)? {
+                            return Err(Error::DuplicateInputName {
+                                name: entry.key().to_string(),
+                                first: Utf8PathBuf::clone(entry.get()),
+                                second: input.clone(),
+                            });
+                        }
+                    }
+                }
+            }
             Err(source) if opts.ignore_failed_read => {
                 let mut stderr = std::io::stderr().lock();
                 let _ = writeln!(stderr, "rz: warning: cannot read `{input}`: {source}");
@@ -585,6 +716,15 @@ pub fn validate_inputs(
         return Err(Error::NoReadableInputs);
     }
     Ok(valid)
+}
+
+/// Resolve the directory an input is in, but not the input itself: a symlink is
+/// a different input from the file it points to.
+fn locate_input(input: &Utf8Path) -> Result<Utf8PathBuf> {
+    Ok(match (input.parent(), input.file_name()) {
+        (Some(parent), Some(name)) => non_empty(parent).canonicalize_utf8()?.join(name),
+        _ => input.canonicalize_utf8()?,
+    })
 }
 
 // ── Stdout extraction ────────────────────────────────────────────────────────
@@ -605,7 +745,7 @@ pub fn extract_tar_to_writer<R: std::io::Read, W: std::io::Write>(
         // Reject entries that attempt path traversal.
         safe_entry_path(orig_path.as_str())?;
 
-        if !should_extract(orig_path.as_str(), &opts.includes, &opts.excludes) {
+        if !is_selected(orig_path.as_str(), opts) {
             continue;
         }
 
@@ -975,7 +1115,7 @@ pub fn append_inputs<W: std::io::Write>(
     for input in inputs {
         let meta = input_metadata(input, opts.follow_symlinks)?;
         let name = input_base_name(input)?;
-        if opts.excludes.is_match(&name) {
+        if matches(&opts.excludes, &name) {
             continue;
         }
         if meta.is_dir() {
@@ -1281,7 +1421,7 @@ fn unpack_tar_entries<R: std::io::Read>(
         }
 
         // Include/exclude check against the original (pre-strip) path.
-        if !should_extract(orig_path.as_str(), &opts.includes, &opts.excludes) {
+        if !is_selected(orig_path.as_str(), opts) {
             continue;
         }
 
@@ -1365,7 +1505,7 @@ fn unpack_tar_entries<R: std::io::Read>(
                 gid: header.gid().ok(),
             });
         } else if entry_type == tar::EntryType::Link {
-            unpack_hard_link(&entry, output, &dest, opts)?;
+            unpack_hard_link(&entry, output, &dest, &written, opts)?;
             written.insert(dest);
         } else {
             // Targets are arbitrary bytes, and a legitimate archive can hold
@@ -1450,10 +1590,13 @@ fn apply_deferred_dir(dir: &DeferredDir, opts: &DecompressOpts<'_>) -> Result<()
 /// The target goes through the same rewrite chain as the entry path, so
 /// `--strip-components` and `--rename` leave the link pointing at the archive's
 /// own copy rather than at a path that no longer exists.
+///
+/// `written` holds the destinations this run has already extracted.
 fn unpack_hard_link<R: std::io::Read>(
     entry: &tar::Entry<'_, R>,
     output: &Utf8Path,
     dest: &Utf8Path,
+    written: &std::collections::HashSet<Utf8PathBuf>,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
     let target = entry
@@ -1469,6 +1612,16 @@ fn unpack_hard_link<R: std::io::Read>(
     })?;
 
     let source = output.join(resolved);
+    // `--no-directory` and rename rules can give the link its target's name.
+    // The extracted target then already is what the link stands for.
+    if source == dest {
+        if written.contains(dest) {
+            return Ok(());
+        }
+        return Err(Error::Io(std::io::Error::other(format!(
+            "`{dest}` is a hard link to `{target}`, which was not extracted"
+        ))));
+    }
     // Linking to a symlink puts the same relative target in another directory.
     if fs_err::symlink_metadata(&source).is_ok_and(|m| m.is_symlink()) {
         let target = fs_err::read_link(&source)?;
@@ -1601,7 +1754,8 @@ pub fn read_paths_from_file(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
 // ── Dry-run helpers ─────────────────────────────────────────────────────────
 
 /// Collect all file paths that would be added to an archive from the given
-/// inputs, honouring exclude patterns.  Used by `--dry-run` on compress.
+/// inputs, honouring exclude patterns.  Used by `--dry-run` on compress, so it
+/// rejects the same inputs a real run does.
 ///
 /// Delegates to [`walk_dir`] for directory traversal.
 pub fn collect_compress_paths(
@@ -1609,10 +1763,10 @@ pub fn collect_compress_paths(
     opts: &CompressOpts<'_>,
 ) -> Result<Vec<String>> {
     let mut paths = Vec::new();
-    for input in inputs {
+    for input in &validate_inputs(inputs, opts)? {
         let meta = input_metadata(input, opts.follow_symlinks)?;
         let name = input_base_name(input)?;
-        if opts.excludes.is_match(&name) || is_skipped_file(input, opts) {
+        if matches(&opts.excludes, &name) {
             continue;
         }
         if meta.is_dir() {

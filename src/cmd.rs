@@ -253,7 +253,8 @@ pub enum Command {
         #[arg(long, value_name = "PATH", value_parser = parse_prefix)]
         prefix: Option<Utf8PathBuf>,
 
-        /// Extract only these specific paths from the archive
+        /// Extract only these specific paths from the archive.  A path that
+        /// matches nothing is an error, but the others are still extracted
         paths: Vec<String>,
 
         /// Password source for encrypted archives (zip and 7z only)
@@ -466,7 +467,8 @@ pub enum Command {
     /// Remove entries from an archive (tar --delete, zip -d)
     ///
     /// Always implemented as a read-then-rewrite into a new file under the
-    /// same path.  7z is not supported.
+    /// same path.  When a pattern matches nothing, that is an error and the
+    /// archive is not changed.  7z is not supported.
     #[command(alias = "rm")]
     Remove {
         /// Existing archive

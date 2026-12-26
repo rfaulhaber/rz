@@ -51,7 +51,7 @@ detects the format, then chains the prefix back onto the rest of stdin so the de
 the whole archive. A terminal/empty stdin yields `Error::NoInput` instead of hanging.
 
 - `src/filter.rs` — exclude/include patterns, path stripping, tar/zip extraction helpers,
-  `should_extract()` predicate, `verify_tar_entries()`, `extract_tar_to_writer()`,
+  `is_selected()` predicate, `NamedPaths` (reports paths that matched nothing), `verify_tar_entries()`, `extract_tar_to_writer()`,
   `count_tar_entries()`, `CountingReader` (byte-tally adapter used by `info_from_reader`)
 - `src/output.rs` — `create_archive()` / `OutputFile`: every archive written to a path goes to a
   temporary file beside it and is renamed into place, keeping the old file's mode; `FileId` keeps

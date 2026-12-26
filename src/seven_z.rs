@@ -53,7 +53,7 @@ fn write_archive(
     for input in inputs {
         let meta = crate::filter::input_metadata(input, opts.follow_symlinks)?;
         let name = crate::filter::input_base_name(input)?;
-        if opts.excludes.is_match(&name) {
+        if crate::filter::matches(&opts.excludes, &name) {
             continue;
         }
         let link_meta = fs_err::symlink_metadata(input)?;
@@ -288,7 +288,7 @@ fn resolve_destination(
 ) -> Result<Option<Utf8PathBuf>> {
     crate::filter::safe_entry_path(&entry.name)?;
 
-    if !crate::filter::should_extract(&entry.name, &opts.includes, &opts.excludes) {
+    if !crate::filter::is_selected(&entry.name, opts) {
         return Ok(None);
     }
 
@@ -454,10 +454,7 @@ pub fn decompress_to_writer<W: std::io::Write>(
             )
         })?;
 
-        if entry.is_directory {
-            return Ok(true);
-        }
-        if !crate::filter::should_extract(&entry.name, &opts.includes, &opts.excludes) {
+        if !crate::filter::is_selected(&entry.name, opts) || entry.is_directory {
             return Ok(true);
         }
         if opts.no_directory {
@@ -496,8 +493,15 @@ pub fn test(
 
 // ── List ──────────────────────────────────────────────────────────────────────
 
-pub fn list(input: &Utf8Path) -> Result<Vec<Entry>> {
-    let archive = sevenz_rust2::Archive::open(input)?;
+/// Read an archive's headers, which are often encrypted along with the contents.
+fn open_archive(input: &Utf8Path, password: Option<&str>) -> Result<sevenz_rust2::Archive> {
+    let password = password.map_or_else(Password::empty, Password::from);
+    let mut file = fs_err::File::open(input)?;
+    Ok(sevenz_rust2::Archive::read(&mut file, &password)?)
+}
+
+pub fn list(input: &Utf8Path, password: Option<&str>) -> Result<Vec<Entry>> {
+    let archive = open_archive(input, password)?;
     let mut entries = Vec::new();
     for file in &archive.files {
         let path = Utf8PathBuf::from(&file.name);
@@ -528,9 +532,9 @@ pub fn list(input: &Utf8Path) -> Result<Vec<Entry>> {
 
 // ── Info ──────────────────────────────────────────────────────────────────────
 
-pub fn info(input: &Utf8Path) -> Result<ArchiveInfo> {
+pub fn info(input: &Utf8Path, password: Option<&str>) -> Result<ArchiveInfo> {
     let compressed_size = fs_err::metadata(input)?.len();
-    let archive = sevenz_rust2::Archive::open(input)?;
+    let archive = open_archive(input, password)?;
 
     Ok(ArchiveInfo {
         format: "7z",

@@ -22,7 +22,7 @@ use globset::GlobSet;
 
 use crate::cmd::Format;
 use crate::error::{Error, Result};
-use crate::filter;
+use crate::filter::{self, NamedPaths};
 use crate::output::{FileId, OutputFile};
 use crate::{CompressOpts, progress::NoProgress};
 
@@ -89,26 +89,28 @@ pub fn append(
     }
 }
 
+/// Remove the entries that match `patterns`.  The archive stays as it is when one
+/// of them matches nothing.
 pub fn remove(
     archive: &Utf8Path,
     fmt: Format,
     patterns: &[String],
     level: Option<u32>,
 ) -> Result<()> {
-    let glob = filter::build_glob_set(patterns)?;
+    let paths = &NamedPaths::new(patterns.to_vec())?;
     match fmt {
-        Format::Tar => tar_remove(archive, &glob),
+        Format::Tar => tar_remove(archive, paths),
         Format::TarGz | Format::TarZst | Format::TarXz => {
-            tar_compressed_remove(archive, fmt, &glob, level)
+            tar_compressed_remove(archive, fmt, paths, level)
         }
         #[cfg(feature = "bzip2")]
-        Format::TarBz2 => tar_compressed_remove(archive, fmt, &glob, level),
+        Format::TarBz2 => tar_compressed_remove(archive, fmt, paths, level),
         #[cfg(not(feature = "bzip2"))]
         Format::TarBz2 => Err(Error::FormatFeatureDisabled {
             format: fmt.to_string(),
             feature: "bzip2",
         }),
-        Format::Zip => zip_remove(archive, &glob),
+        Format::Zip => zip_remove(archive, paths),
         Format::SevenZ => Err(Error::ModifyUnsupported {
             operation: "remove",
             format: fmt.to_string(),
@@ -220,7 +222,7 @@ fn append_inputs_with_index<W: Write>(
     for input in inputs {
         let meta = filter::input_metadata(input, opts.follow_symlinks)?;
         let name = filter::input_base_name(input)?;
-        if opts.excludes.is_match(&name) {
+        if filter::matches(&opts.excludes, &name) {
             continue;
         }
         if meta.is_dir() {
@@ -316,7 +318,7 @@ fn plan_update_names(
     for input in inputs {
         let meta = filter::input_metadata(input, opts.follow_symlinks)?;
         let name = filter::input_base_name(input)?;
-        if opts.excludes.is_match(&name) {
+        if filter::matches(&opts.excludes, &name) {
             continue;
         }
         if meta.is_dir() {
@@ -799,7 +801,7 @@ fn tar_compressed_append(
     out.commit()
 }
 
-fn tar_remove(archive: &Utf8Path, glob: &GlobSet) -> Result<()> {
+fn tar_remove(archive: &Utf8Path, paths: &NamedPaths) -> Result<()> {
     // Read-rewrite under a temp file, even for uncompressed tar.  Could be
     // done in place by truncating after each surviving entry, but the temp
     // file approach is simpler and atomic via rename.
@@ -808,17 +810,18 @@ fn tar_remove(archive: &Utf8Path, glob: &GlobSet) -> Result<()> {
 
     let in_file = fs_err::File::open(archive)?;
     let mut reader: Box<dyn Read> = Box::new(BufReader::new(in_file));
-    let mut keep = |name: &str| !glob.is_match(name.trim_end_matches('/'));
+    let mut keep = |name: &str| !paths.find(name);
     copy_raw_entries(&mut builder, &mut reader, &mut keep)?;
 
     builder.into_inner()?.flush()?;
+    paths.check()?;
     out.commit()
 }
 
 fn tar_compressed_remove(
     archive: &Utf8Path,
     fmt: Format,
-    glob: &GlobSet,
+    paths: &NamedPaths,
     level: Option<u32>,
 ) -> Result<()> {
     let level = level.or_else(|| default_level_for(fmt));
@@ -826,7 +829,7 @@ fn tar_compressed_remove(
     let mut handle = tar_compressed_writer(fmt, BufWriter::new(out.writer()?), level)?;
 
     let mut reader = open_tar_reader(archive, fmt)?;
-    let mut keep = |name: &str| !glob.is_match(name.trim_end_matches('/'));
+    let mut keep = |name: &str| !paths.find(name);
     handle.copy_existing(&mut reader, &mut keep)?;
     let empty: &[Utf8PathBuf] = &[];
     let opts = CompressOpts::new(level, GlobSet::empty());
@@ -836,6 +839,7 @@ fn tar_compressed_remove(
     };
     handle.append_inputs(empty, &opts, None)?;
     handle.finish()?;
+    paths.check()?;
     out.commit()
 }
 
@@ -945,7 +949,7 @@ fn plan_zip_entries(
     for input in inputs {
         let meta = filter::input_metadata(input, opts.follow_symlinks)?;
         let name = filter::input_base_name(input)?;
-        if opts.excludes.is_match(&name) {
+        if filter::matches(&opts.excludes, &name) {
             continue;
         }
         if meta.is_dir() {
@@ -1021,7 +1025,7 @@ fn zip_rewrite_with(
             }
             PlannedZipEntry::File { name, fs_path } => {
                 let meta = filter::input_metadata(fs_path, opts.follow_symlinks)?;
-                dst.start_file(name, crate::zip::with_unix_mode(options, &meta)?)?;
+                dst.start_file(name, crate::zip::with_file_metadata(options, &meta)?)?;
                 let mut f = fs_err::File::open(fs_path)?;
                 let size = std::io::copy(&mut f, &mut dst)?;
                 opts.progress.set_entry(name);
@@ -1046,7 +1050,7 @@ fn should_add_zip_entry(
     is_newer_than_archive(name, fs_mtime, idx)
 }
 
-fn zip_remove(archive: &Utf8Path, glob: &GlobSet) -> Result<()> {
+fn zip_remove(archive: &Utf8Path, paths: &NamedPaths) -> Result<()> {
     let in_file = fs_err::File::open(archive)?;
     let mut src = zip::ZipArchive::new(in_file)?;
     let out = OutputFile::create(archive)?;
@@ -1054,12 +1058,13 @@ fn zip_remove(archive: &Utf8Path, glob: &GlobSet) -> Result<()> {
 
     for i in 0..src.len() {
         let name = src.by_index_raw(i)?.name()?.into_owned();
-        if glob.is_match(name.trim_end_matches('/')) {
+        if paths.find(&name) {
             continue;
         }
         dst.raw_copy_file(src.by_index_raw(i)?)?;
     }
 
     dst.finish()?;
+    paths.check()?;
     out.commit()
 }

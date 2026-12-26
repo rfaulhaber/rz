@@ -96,8 +96,8 @@ pub const TAR_BZ2: FormatHarness = FormatHarness {
 pub const SEVEN_Z: FormatHarness = FormatHarness {
     compress: rz_archive::seven_z::compress,
     decompress: rz_archive::seven_z::decompress,
-    list: rz_archive::seven_z::list,
-    info: rz_archive::seven_z::info,
+    list: |input| rz_archive::seven_z::list(input, None),
+    info: |input| rz_archive::seven_z::info(input, None),
     ext: ".7z",
     format_name: "7z",
     preserves_top_dir: true,

@@ -1,5 +1,6 @@
 use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use clap::{CommandFactory, Parser};
@@ -63,6 +64,39 @@ fn reject_encryption_for_non_supported(fmt: &Format, password: &Option<String>) 
     Err(Error::EncryptionUnsupported(fmt.to_string()))
 }
 
+/// Set when a write failed because the program reading our output has exited.
+static STDOUT_CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// Standard output for listings and extracted files.
+///
+/// Callers have to flush it, because errors can show up as late as that.  A
+/// closed pipe, as in `rz list x.tar | head -1`, stops the command like any
+/// other error, but [`main`] does not treat it as a failure.
+struct Stdout(std::io::StdoutLock<'static>);
+
+impl Stdout {
+    fn lock() -> Self {
+        Self(std::io::stdout().lock())
+    }
+
+    fn explain(e: std::io::Error) -> std::io::Error {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            STDOUT_CLOSED.store(true, Ordering::Relaxed);
+        }
+        std::io::Error::new(e.kind(), format!("cannot write to standard output: {e}"))
+    }
+}
+
+impl Write for Stdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf).map_err(Self::explain)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush().map_err(Self::explain)
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Some(n) = cli.threads
@@ -73,6 +107,9 @@ fn main() -> ExitCode {
             .build_global();
     }
     if let Err(e) = run(cli) {
+        if STDOUT_CLOSED.load(Ordering::Relaxed) {
+            return ExitCode::SUCCESS;
+        }
         let mut stderr = std::io::stderr().lock();
         // Error messages embed archive entry names (FileExists, PathTraversal,
         // unpack I/O errors), which hostile archives can lace with terminal
@@ -368,10 +405,11 @@ fn run(cli: Cli) -> Result<()> {
                         .collect(),
                 };
                 let paths = filter::collect_compress_paths(&input, &dry_opts)?;
-                let mut stdout = std::io::stdout().lock();
+                let mut stdout = Stdout::lock();
                 for p in &paths {
-                    let _ = writeln!(stdout, "{p}");
+                    writeln!(stdout, "{p}")?;
                 }
+                stdout.flush()?;
                 return Ok(());
             }
 
@@ -547,11 +585,8 @@ fn run(cli: Cli) -> Result<()> {
             };
 
             let excludes = filter::build_excludes(exclude, &exclude_from)?;
-            let includes = {
-                let mut all_includes = include;
-                all_includes.extend(paths);
-                filter::build_glob_set(&all_includes)?
-            };
+            let includes = filter::build_glob_set(&include)?;
+            let paths = filter::NamedPaths::new(paths)?;
 
             // Flag-support validation runs before the dry-run branch so a
             // preview never exits 0 for a command whose real run would be
@@ -624,7 +659,7 @@ fn run(cli: Cli) -> Result<()> {
                         Format::TarXz => tar_xz::list(&input)?,
                         #[cfg(feature = "bzip2")]
                         Format::TarBz2 => tar_bz2::list(&input)?,
-                        Format::SevenZ => seven_z::list(&input)?,
+                        Format::SevenZ => seven_z::list(&input, password.as_deref())?,
                         #[allow(unreachable_patterns)]
                         other => return Err(Error::UnsupportedFormat(other.to_string())),
                     }
@@ -641,6 +676,7 @@ fn run(cli: Cli) -> Result<()> {
                     strip_components,
                     includes,
                     excludes,
+                    paths,
                     backup_suffix: None,
                     preserve_permissions,
                     same_owner,
@@ -651,7 +687,7 @@ fn run(cli: Cli) -> Result<()> {
                     progress: &NoProgress,
                     password: None,
                 };
-                let mut stdout = std::io::stdout().lock();
+                let mut stdout = Stdout::lock();
                 for entry in &entries {
                     // The real run rejects names that escape the output
                     // directory before any filtering, and links that do once
@@ -660,11 +696,7 @@ fn run(cli: Cli) -> Result<()> {
                     // targets live in the solid stream and stay
                     // extraction-time-only.)
                     filter::safe_entry_path(entry.path.as_str())?;
-                    if !filter::should_extract(
-                        entry.path.as_str(),
-                        &dry_opts.includes,
-                        &dry_opts.excludes,
-                    ) {
+                    if !filter::is_selected(entry.path.as_str(), &dry_opts) {
                         continue;
                     }
                     if !filter::passes_time_filter(entry.mtime as i64, newer_than, older_than) {
@@ -688,14 +720,15 @@ fn run(cli: Cli) -> Result<()> {
                         } else {
                             dest
                         };
-                        let _ = writeln!(
+                        writeln!(
                             stdout,
                             "{}",
                             rz_archive::progress::escape_entry_name(dest.as_str())
-                        );
+                        )?;
                     }
                 }
-                return Ok(());
+                stdout.flush()?;
+                return dry_opts.paths.check();
             }
 
             // Tar-family extraction expects its output directory to already
@@ -743,6 +776,7 @@ fn run(cli: Cli) -> Result<()> {
                 strip_components,
                 includes,
                 excludes,
+                paths,
                 backup_suffix,
                 preserve_permissions,
                 same_owner,
@@ -755,7 +789,7 @@ fn run(cli: Cli) -> Result<()> {
             };
 
             if to_stdout {
-                let mut stdout = std::io::stdout().lock();
+                let mut stdout = Stdout::lock();
                 if from_stdin {
                     let reader = stdin_reader.take().ok_or(Error::NoInput)?;
                     match fmt {
@@ -799,6 +833,7 @@ fn run(cli: Cli) -> Result<()> {
                         other => return Err(Error::UnsupportedFormat(other.to_string())),
                     }
                 }
+                stdout.flush()?;
             } else if from_stdin {
                 let output = output.unwrap_or_else(|| ".".into());
                 let reader = stdin_reader.take().ok_or(Error::NoInput)?;
@@ -839,6 +874,7 @@ fn run(cli: Cli) -> Result<()> {
                     format_size(progress.position(), false)
                 );
             }
+            opts.paths.check()?;
         }
 
         Command::List {
@@ -870,7 +906,7 @@ fn run(cli: Cli) -> Result<()> {
                     Format::TarXz => tar_xz::list(&input)?,
                     #[cfg(feature = "bzip2")]
                     Format::TarBz2 => tar_bz2::list(&input)?,
-                    Format::SevenZ => seven_z::list(&input)?,
+                    Format::SevenZ => seven_z::list(&input, password.as_deref())?,
                     #[allow(unreachable_patterns)]
                     other => return Err(Error::UnsupportedFormat(other.to_string())),
                 }
@@ -892,10 +928,10 @@ fn run(cli: Cli) -> Result<()> {
                 .filter(|e| filter::should_extract(e.path.as_str(), &includes, &excludes))
                 .collect();
 
-            let mut stdout = std::io::stdout().lock();
+            let mut stdout = Stdout::lock();
             if json {
-                let _ = serde_json::to_writer_pretty(&mut stdout, &filtered);
-                let _ = writeln!(stdout);
+                serde_json::to_writer_pretty(&mut stdout, &filtered).map_err(std::io::Error::from)?;
+                writeln!(stdout)?;
             } else {
                 for entry in &filtered {
                     // Entry names come straight from archive metadata —
@@ -905,16 +941,17 @@ fn run(cli: Cli) -> Result<()> {
                     if long {
                         let kind = if entry.is_dir { "d" } else { "-" };
                         let size_str = format_size(entry.size, human_readable);
-                        let _ = writeln!(
+                        writeln!(
                             stdout,
                             "{kind}{:06o}  {:>10}  {name}",
                             entry.mode, size_str,
-                        );
+                        )?;
                     } else {
-                        let _ = writeln!(stdout, "{name}");
+                        writeln!(stdout, "{name}")?;
                     }
                 }
             }
+            stdout.flush()?;
         }
 
         Command::Test {
@@ -996,30 +1033,31 @@ fn run(cli: Cli) -> Result<()> {
                     Format::TarXz => tar_xz::info(&input)?,
                     #[cfg(feature = "bzip2")]
                     Format::TarBz2 => tar_bz2::info(&input)?,
-                    Format::SevenZ => seven_z::info(&input)?,
+                    Format::SevenZ => seven_z::info(&input, password.as_deref())?,
                     #[allow(unreachable_patterns)]
                     other => return Err(Error::UnsupportedFormat(other.to_string())),
                 }
             };
 
-            let mut stdout = std::io::stdout().lock();
+            let mut stdout = Stdout::lock();
             if json {
-                let _ = serde_json::to_writer_pretty(&mut stdout, &info);
-                let _ = writeln!(stdout);
+                serde_json::to_writer_pretty(&mut stdout, &info).map_err(std::io::Error::from)?;
+                writeln!(stdout)?;
             } else {
-                let _ = writeln!(stdout, "Format:       {}", info.format);
-                let _ = writeln!(stdout, "Entries:      {}", info.entry_count);
-                let _ = writeln!(
+                writeln!(stdout, "Format:       {}", info.format)?;
+                writeln!(stdout, "Entries:      {}", info.entry_count)?;
+                writeln!(
                     stdout,
                     "Compressed:   {}",
                     format_size(info.compressed_size, human_readable)
-                );
-                let _ = writeln!(
+                )?;
+                writeln!(
                     stdout,
                     "Uncompressed: {}",
                     format_size(info.total_uncompressed, human_readable)
-                );
+                )?;
             }
+            stdout.flush()?;
         }
 
         Command::Formats { json } => {
@@ -1028,14 +1066,20 @@ fn run(cli: Cli) -> Result<()> {
 
         Command::Completions { shell } => {
             let mut cmd = Cli::command();
-            clap_complete::generate(shell, &mut cmd, "rz", &mut std::io::stdout().lock());
+            // `generate` panics when it cannot write.
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut cmd, "rz", &mut script);
+            let mut stdout = Stdout::lock();
+            stdout.write_all(&script)?;
+            stdout.flush()?;
         }
 
         Command::Man => {
             let cmd = Cli::command();
             let man = clap_mangen::Man::new(cmd);
-            let mut stdout = std::io::stdout().lock();
-            man.render(&mut stdout).map_err(Error::Io)?;
+            let mut stdout = Stdout::lock();
+            man.render(&mut stdout)?;
+            stdout.flush()?;
         }
 
         Command::Append {
@@ -1179,33 +1223,6 @@ fn resolve_convert_output_format(
     Err(Error::ConvertCannotInferOutputFormat)
 }
 
-/// Derive the output path when `--output` was omitted but `--to` was given.
-///
-/// Strips the input's extension(s) for `fmt_in` and appends `fmt_out`'s
-/// canonical extension.  The directory component of `input` is preserved so
-/// the output lands alongside the input.
-///
-/// Example: `/path/foo.tar.gz` + `--to tar-zst` → `/path/foo.tar.zst`
-fn derive_convert_output(input: &Utf8Path, fmt_out: Format, fmt_in: Format) -> Utf8PathBuf {
-    // We need to work on the file name, then re-join with the parent.
-    let name = input.file_name().unwrap_or("archive");
-    let stem = {
-        let mut s = name;
-        for ext in fmt_in.recognized_extensions() {
-            if s.len() >= ext.len() && s[s.len() - ext.len()..].eq_ignore_ascii_case(ext) {
-                s = &s[..s.len() - ext.len()];
-                break;
-            }
-        }
-        if s.is_empty() { "archive" } else { s }
-    };
-    let new_name = format!("{stem}{}", fmt_out.extension());
-    match input.parent() {
-        Some(parent) if !parent.as_str().is_empty() => parent.join(new_name),
-        _ => Utf8PathBuf::from(new_name),
-    }
-}
-
 /// Return `true` when two paths refer to the same filesystem object.
 ///
 /// Canonicalization is attempted on both sides; if either fails (e.g. the
@@ -1229,7 +1246,7 @@ fn dispatch_list(fmt: Format, input: &Utf8Path) -> Result<Vec<rz_archive::Entry>
         Format::TarXz => tar_xz::list(input),
         #[cfg(feature = "bzip2")]
         Format::TarBz2 => tar_bz2::list(input),
-        Format::SevenZ => seven_z::list(input),
+        Format::SevenZ => seven_z::list(input, None),
         #[allow(unreachable_patterns)]
         other => Err(Error::UnsupportedFormat(other.to_string())),
     }
@@ -1294,7 +1311,7 @@ fn run_convert(
 
     let output_path = match output {
         Some(p) => p,
-        None => derive_convert_output(&input, fmt_out, fmt_in),
+        None => fmt_in.converted_path(&input, fmt_out),
     };
 
     if !force && fs_err::metadata(&output_path).is_ok() {
@@ -1494,18 +1511,17 @@ fn print_formats(json: bool) -> Result<()> {
         })
         .collect();
 
+    let mut stdout = Stdout::lock();
     if json {
-        let mut stdout = std::io::stdout().lock();
         let json = serde_json::to_string(&formats).map_err(std::io::Error::other)?;
-        let _ = writeln!(stdout, "{}", json);
+        writeln!(stdout, "{}", json)?;
     } else {
-        let mut stdout = std::io::stdout().lock();
-        let _ = writeln!(
+        writeln!(
             stdout,
             "{:<12} {:<12} {:<16} STATUS",
             "FORMAT", "EXTENSION", "BACKEND"
-        );
-        let _ = writeln!(stdout, "{}", "-".repeat(52));
+        )?;
+        writeln!(stdout, "{}", "-".repeat(52))?;
 
         for OutputFormat {
             format,
@@ -1524,12 +1540,13 @@ fn print_formats(json: bool) -> Result<()> {
                 None => "-".into(),
             };
 
-            let _ = writeln!(
+            writeln!(
                 stdout,
                 "{format:<12} {extension:<12} {backend:<16} {status}"
-            );
+            )?;
         }
     }
+    stdout.flush()?;
     Ok(())
 }
 
