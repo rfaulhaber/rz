@@ -29,7 +29,7 @@ cargo install --path .
 
 ### With optional C-backed codecs
 
-The default build is pure Rust. For faster xz and bzip2 via C libraries:
+By default, the tar formats use compression libraries written in Rust. Building still needs a C compiler, because the zip library includes the C zstd library. For faster xz, and for tar.bz2 support, enable the C libraries:
 
 ```sh
 cargo install --path . --features xz2,bzip2
@@ -38,7 +38,7 @@ cargo install --path . --features xz2,bzip2
 ### Nix
 
 ```sh
-nix build              # default (pure Rust)
+nix build              # default
 nix build .#with-xz2   # with C-backed xz
 nix build .#with-xz2-bzip2
 ```
@@ -84,7 +84,7 @@ rz compress mydir -o mydir.tar.gz --exclude-vcs --exclude-backups
 # Respect .gitignore rules
 rz compress mydir -o mydir.tar.gz --exclude-vcs-ignores
 
-# By default, symlinks are stored as symlinks (tar-family and zip).
+# By default, symlinks are stored as symlinks.
 # Use -H / --follow-symlinks to archive the target's content instead.
 rz compress mydir -o mydir.tar.gz -H
 
@@ -98,7 +98,7 @@ rz compress mydir -o mydir.tar.gz -n
 rz compress mydir -o mydir.tar.gz --totals
 
 # Compress to stdout (tar-based formats; requires --format)
-rz compress mydir -o - -f tar-gz | ssh host 'rz d - -f tar-gz'
+rz compress mydir -o - -f tar-gz | ssh host 'rz d'
 
 # Short alias
 rz c mydir -o mydir.tar.zst
@@ -129,8 +129,8 @@ rz decompress release.tar.gz src/main.rs src/deep/
 # Extract a file to stdout
 rz decompress release.tar.gz -O config.toml
 
-# Read archive from stdin (tar-based formats; requires --format)
-cat mydir.tar.gz | rz decompress - -f tar-gz -o /tmp/out
+# Read archive from stdin (tar-based formats; the format is detected)
+cat mydir.tar.gz | rz decompress -o /tmp/out
 
 # Overwrite existing files
 rz decompress mydir.tar.gz -F
@@ -189,7 +189,7 @@ rz convert foo.tar.gz --to tar-zst
 rz convert archive.zip -o archive.tar.xz
 
 # Override the compression level of the output archive
-rz convert archive.tar.gz --to tar-zst --level 19
+rz convert archive.tar.gz --to tar-xz --level 9
 
 # Overwrite existing output
 rz convert archive.tar.gz -o archive.tar.zst -F
@@ -264,13 +264,13 @@ rz info mydir.tar.gz --human-readable
 ## Encryption
 
 ZIP and 7z archives support AES-256 encryption.  Three mutually exclusive
-password sources are available on all subcommands (`compress`, `decompress`,
-`list`, `test`, `info`):
+password sources are available on `compress`, `decompress`, `list`, `test` and
+`info`:
 
 | Flag | Description |
 |------|-------------|
 | `--password-stdin` | Read password from stdin — **recommended** (not visible in process list or shell history) |
-| `--password-file PATH` | Read first line of a file, trimmed of trailing whitespace |
+| `--password-file PATH` | Read first line of a file, without its line ending; spaces are kept |
 | `--password STRING` | Inline password — **UNSAFE** (visible via `ps` and recorded in shell history) |
 
 ```sh
@@ -303,28 +303,12 @@ streams in both directions; bzip2 is unavailable.
 
 ## Known limitations
 
-- **tar.zst compression level**: The pure-Rust `ruzstd` encoder currently only
-  supports a single compression level (`Fastest`, roughly zstd level 1).
-  `--level 0` selects uncompressed framing; all other values use `Fastest`.
-- **tar.zst memory usage**: The pure-Rust `ruzstd` encoder buffers the entire
-  tar archive in memory before compressing. For large archives this can use
-  significant RAM.
-- **7z format**: Does not support `--strip-components`. Extracts contents
-  flat (does not preserve the top-level directory wrapper).
+- **tar.zst compression level**: The `ruzstd` encoder has a single compression level (`Fastest`, roughly zstd level 1), which is used when `--level` is omitted. `--level 0` stores the data uncompressed, and any other level is an error.
+- **tar.gz and tar.zst memory usage**: The entire tar archive is held in memory before it is compressed. For large archives this can use significant RAM.
+- **7z format**: Does not support `--strip-components`.
 - **Stdin/stdout streaming**: Only tar-based formats support `-` for
   stdin/stdout. ZIP and 7z require seekable I/O and will error.
-- **Symlinks**: tar-family and zip store symlinks as links by default; pass
-  `-H` / `--follow-symlinks` to archive the target's content instead. On Unix,
-  both the tar and zip extractors recreate stored links as real symlinks,
-  rejecting any link whose target is absolute or escapes the output directory;
-  on non-Unix platforms zip symlinks extract as text files containing the
-  target path. 7z follows symlinks unconditionally on compress — a limitation
-  of the `sevenz-rust2` backend.
-- **Zip list -l**: Per-entry sizes and permissions are not shown for zip archives
-  in long-listing mode. The upstream `zip` crate does not expose central
-  directory metadata without seeking to each entry's local file header, which
-  would negate the performance benefit of reading only the central directory.
-  Listing zip entry names (without `-l`) is instant regardless of archive size.
+- **Symlinks**: Symlinks are stored as links by default; pass `-H` / `--follow-symlinks` to archive the target's content instead. On Unix, extraction recreates them, but rejects any link whose target is absolute or outside the output directory. On other platforms, links in zip and 7z archives are extracted as text files containing the target path.
 
 ## License
 

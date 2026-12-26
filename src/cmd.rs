@@ -14,7 +14,7 @@ pub struct PasswordArgs {
     #[arg(long, conflicts_with_all = ["password_file", "password"])]
     pub password_stdin: bool,
 
-    /// Read password from a file (first line, whitespace-trimmed)
+    /// Read password from a file (first line, without its line ending)
     #[arg(long, value_name = "PATH", conflicts_with_all = ["password_stdin", "password"])]
     pub password_file: Option<Utf8PathBuf>,
 
@@ -366,10 +366,10 @@ pub enum Command {
 
     /// Append files to an existing archive (tar -r, zip -u)
     ///
-    /// Uncompressed tar and zip support in-place append (fast).  Compressed
+    /// Uncompressed tar is appended to in place (fast).  Zip and compressed
     /// tar formats (tar.gz, tar.zst, tar.xz, tar.bz2) are rewritten to a new
-    /// file under the same path, since their compression layer cannot be
-    /// patched in place.  7z and encrypted zip archives are not supported.
+    /// file, which then replaces the original.  7z and encrypted zip archives
+    /// are not supported.
     #[command(alias = "r")]
     Append {
         /// Existing archive
