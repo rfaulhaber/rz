@@ -1,6 +1,7 @@
 use std::io::BufRead;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -14,15 +15,92 @@ use crate::{CompressOpts, DecompressOpts};
 /// must match at least one include pattern.  Excludes are always applied
 /// afterward.
 pub fn should_extract(path: &str, includes: &GlobSet, excludes: &GlobSet) -> bool {
-    let clean = path.trim_end_matches('/');
-    if !includes.is_empty() && !includes.is_match(clean) {
-        return false;
-    }
-    if !excludes.is_empty() && excludes.is_match(clean) {
-        return false;
-    }
-    true
+    (includes.is_empty() || matches(includes, path)) && !matches(excludes, path)
 }
+
+/// Returns `true` when `opts` select the entry `name` for extraction, as far as
+/// its name goes.  Takes note of the `opts.paths` it matches.
+pub fn is_selected(name: &str, opts: &DecompressOpts<'_>) -> bool {
+    let named = opts.paths.find(name);
+    let included = named
+        || matches(&opts.includes, name)
+        || (opts.includes.is_empty() && opts.paths.is_empty());
+    included && !matches(&opts.excludes, name)
+}
+
+/// Match an entry name against patterns from [`build_glob_set`].
+pub fn matches(patterns: &GlobSet, name: &str) -> bool {
+    !patterns.is_empty() && patterns.is_match(plain_name(name))
+}
+
+/// Strip what makes no difference to which file a name stands for: `./` at the
+/// start, which some tools put on every entry, and the `/` that marks a
+/// directory.
+fn plain_name(name: &str) -> &str {
+    let mut plain = name.trim_end_matches('/');
+    while let Some(rest) = plain.strip_prefix("./") {
+        plain = rest.trim_start_matches('/');
+    }
+    plain
+}
+
+/// Paths or patterns that the user named and expects to be in the archive.
+#[derive(Default)]
+pub struct NamedPaths {
+    paths: Vec<String>,
+    globs: GlobSet,
+    /// Whether an entry has matched, for each of `paths`.  Atomic because
+    /// extraction options are shared between threads.
+    found: Vec<AtomicBool>,
+}
+
+impl NamedPaths {
+    pub fn new(paths: Vec<String>) -> Result<Self> {
+        Ok(Self {
+            globs: build_glob_set(&paths)?,
+            found: paths.iter().map(|_| AtomicBool::new(false)).collect(),
+            paths,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+
+    /// Returns `true` when `name` matches one of the paths, and takes note of
+    /// every one it matches.
+    pub fn find(&self, name: &str) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let matching = self.globs.matches(plain_name(name));
+        for glob in &matching {
+            if let Some(found) = self.found.get(glob / GLOBS_PER_PATTERN) {
+                found.store(true, Ordering::Relaxed);
+            }
+        }
+        !matching.is_empty()
+    }
+
+    /// Report the paths that no entry has matched.
+    pub fn check(&self) -> Result<()> {
+        let missing: Vec<String> = self
+            .paths
+            .iter()
+            .zip(&self.found)
+            .filter(|(_, found)| !found.load(Ordering::Relaxed))
+            .map(|(path, _)| format!("`{path}`"))
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::NoMatchingEntry(missing.join(", ")))
+        }
+    }
+}
+
+/// How many globs [`build_glob_set`] adds for each pattern.
+const GLOBS_PER_PATTERN: usize = 2;
 
 /// Build a [`GlobSet`] from glob patterns (used for both include and exclude
 /// rules — semantics are identical, only the caller's interpretation differs).
@@ -31,16 +109,27 @@ pub fn should_extract(path: &str, includes: &GlobSet, excludes: &GlobSet) -> boo
 /// directory depth (matching `tar --exclude` behaviour).  Each pattern also
 /// generates a `<pattern>/**` variant so that matching a directory name also
 /// matches everything inside it.
+///
+/// A trailing slash is ignored.  So is a leading `./`, except that such a
+/// pattern matches only at the top, like others with a `/`.  `.` matches
+/// everything.
+///
+/// The result has to be matched through [`matches`], which prepares names the
+/// same way.
 pub fn build_glob_set(patterns: &[String]) -> Result<GlobSet> {
     if patterns.is_empty() {
         return Ok(GlobSet::empty());
     }
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
-        let effective = if pattern.contains('/') {
-            pattern.clone()
-        } else {
-            format!("**/{pattern}")
+        let trimmed = match pattern.trim_end_matches('/') {
+            "" => pattern,
+            trimmed => trimmed,
+        };
+        let effective = match plain_name(trimmed) {
+            "." => "**".to_owned(),
+            plain if trimmed.contains('/') => plain.to_owned(),
+            plain => format!("**/{plain}"),
         };
         let glob = GlobBuilder::new(&effective)
             .literal_separator(true)
@@ -287,7 +376,7 @@ where
             .ok_or_else(|| Error::InvalidUtf8Path(entry_path.display().to_string()))?;
         let archive_name = format!("{prefix}/{file_name}");
 
-        if excludes.is_match(&archive_name) {
+        if matches(excludes, &archive_name) {
             continue;
         }
 
@@ -349,7 +438,7 @@ where
             .ok_or_else(|| Error::InvalidUtf8Path(relative.display().to_string()))?;
         let archive_name = format!("{prefix}/{rel_str}");
 
-        if excludes.is_match(&archive_name) {
+        if matches(excludes, &archive_name) {
             continue;
         }
 
@@ -578,7 +667,7 @@ pub fn validate_inputs(
     let mut names = std::collections::HashMap::new();
     for input in inputs {
         let name = input.file_name().unwrap_or(input.as_str());
-        if opts.excludes.is_match(name) {
+        if matches(&opts.excludes, name) {
             continue;
         }
         match stat_input_raw(input, opts.follow_symlinks) {
@@ -656,7 +745,7 @@ pub fn extract_tar_to_writer<R: std::io::Read, W: std::io::Write>(
         // Reject entries that attempt path traversal.
         safe_entry_path(orig_path.as_str())?;
 
-        if !should_extract(orig_path.as_str(), &opts.includes, &opts.excludes) {
+        if !is_selected(orig_path.as_str(), opts) {
             continue;
         }
 
@@ -1026,7 +1115,7 @@ pub fn append_inputs<W: std::io::Write>(
     for input in inputs {
         let meta = input_metadata(input, opts.follow_symlinks)?;
         let name = input_base_name(input)?;
-        if opts.excludes.is_match(&name) {
+        if matches(&opts.excludes, &name) {
             continue;
         }
         if meta.is_dir() {
@@ -1332,7 +1421,7 @@ fn unpack_tar_entries<R: std::io::Read>(
         }
 
         // Include/exclude check against the original (pre-strip) path.
-        if !should_extract(orig_path.as_str(), &opts.includes, &opts.excludes) {
+        if !is_selected(orig_path.as_str(), opts) {
             continue;
         }
 
@@ -1677,7 +1766,7 @@ pub fn collect_compress_paths(
     for input in &validate_inputs(inputs, opts)? {
         let meta = input_metadata(input, opts.follow_symlinks)?;
         let name = input_base_name(input)?;
-        if opts.excludes.is_match(&name) {
+        if matches(&opts.excludes, &name) {
             continue;
         }
         if meta.is_dir() {

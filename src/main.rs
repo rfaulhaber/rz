@@ -547,11 +547,8 @@ fn run(cli: Cli) -> Result<()> {
             };
 
             let excludes = filter::build_excludes(exclude, &exclude_from)?;
-            let includes = {
-                let mut all_includes = include;
-                all_includes.extend(paths);
-                filter::build_glob_set(&all_includes)?
-            };
+            let includes = filter::build_glob_set(&include)?;
+            let paths = filter::NamedPaths::new(paths)?;
 
             // Flag-support validation runs before the dry-run branch so a
             // preview never exits 0 for a command whose real run would be
@@ -641,6 +638,7 @@ fn run(cli: Cli) -> Result<()> {
                     strip_components,
                     includes,
                     excludes,
+                    paths,
                     backup_suffix: None,
                     preserve_permissions,
                     same_owner,
@@ -660,11 +658,7 @@ fn run(cli: Cli) -> Result<()> {
                     // targets live in the solid stream and stay
                     // extraction-time-only.)
                     filter::safe_entry_path(entry.path.as_str())?;
-                    if !filter::should_extract(
-                        entry.path.as_str(),
-                        &dry_opts.includes,
-                        &dry_opts.excludes,
-                    ) {
+                    if !filter::is_selected(entry.path.as_str(), &dry_opts) {
                         continue;
                     }
                     if !filter::passes_time_filter(entry.mtime as i64, newer_than, older_than) {
@@ -695,7 +689,7 @@ fn run(cli: Cli) -> Result<()> {
                         );
                     }
                 }
-                return Ok(());
+                return dry_opts.paths.check();
             }
 
             // Tar-family extraction expects its output directory to already
@@ -743,6 +737,7 @@ fn run(cli: Cli) -> Result<()> {
                 strip_components,
                 includes,
                 excludes,
+                paths,
                 backup_suffix,
                 preserve_permissions,
                 same_owner,
@@ -839,6 +834,7 @@ fn run(cli: Cli) -> Result<()> {
                     format_size(progress.position(), false)
                 );
             }
+            opts.paths.check()?;
         }
 
         Command::List {

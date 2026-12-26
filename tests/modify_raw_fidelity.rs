@@ -103,16 +103,28 @@ fn write_pax_tar(path: &Utf8PathBuf) -> TestResult {
     Ok(())
 }
 
+/// Remove `plain.txt`, the last entry in both fixtures, and check that
+/// everything before it was copied unchanged.  Puts the original back.
+fn assert_remove_copies_verbatim(tmp: &Utf8PathBuf, archive: &str) -> TestResult {
+    let before = fs_err::read(tmp.join(archive))?;
+    run(tmp, &["remove", archive, "plain.txt"])?;
+
+    // Its header and one block of data, before the two blocks that end the
+    // archive.
+    let mut expected = before[..before.len() - 4 * 512].to_vec();
+    expected.resize(expected.len() + 2 * 512, 0);
+    assert_eq!(fs_err::read(tmp.join(archive))?, expected);
+
+    fs_err::write(tmp.join(archive), before)?;
+    Ok(())
+}
+
 #[test]
 fn remove_matches_resolved_long_names_and_preserves_them() -> TestResult {
     let (_guard, tmp) = temp_dir()?;
     let archive = tmp.join("long.tar");
     write_long_name_tar(&archive)?;
-    let before = fs_err::read(&archive)?;
-
-    // No-match remove: byte-identical, long-name group intact.
-    run(&tmp, &["remove", "long.tar", "nomatch"])?;
-    assert_eq!(fs_err::read(&archive)?, before, "no-match remove must be a byte-level no-op");
+    assert_remove_copies_verbatim(&tmp, "long.tar")?;
 
     // Removing by the *resolved* long name works.
     run(&tmp, &["remove", "long.tar", &long_name()])?;
@@ -128,7 +140,6 @@ fn pax_records_survive_and_keep_matches_pax_path() -> TestResult {
     let (_guard, tmp) = temp_dir()?;
     let archive = tmp.join("pax.tar");
     write_pax_tar(&archive)?;
-    let before = fs_err::read(&archive)?;
 
     // The listing resolves the pax path (tar-rs side), sanity-checking the
     // fixture.
@@ -139,9 +150,7 @@ fn pax_records_survive_and_keep_matches_pax_path() -> TestResult {
         "fixture listing: {stdout}",
     );
 
-    // No-match remove: pax group carried through verbatim.
-    run(&tmp, &["remove", "pax.tar", "nomatch"])?;
-    assert_eq!(fs_err::read(&archive)?, before, "no-match remove must be a byte-level no-op");
+    assert_remove_copies_verbatim(&tmp, "pax.tar")?;
 
     // Removing by the pax-resolved name drops the whole group.
     run(&tmp, &["remove", "pax.tar", "pax/override-name.txt"])?;

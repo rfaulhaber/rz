@@ -53,7 +53,7 @@ fn write_archive(
     for input in inputs {
         let meta = crate::filter::input_metadata(input, opts.follow_symlinks)?;
         let name = crate::filter::input_base_name(input)?;
-        if opts.excludes.is_match(&name) {
+        if crate::filter::matches(&opts.excludes, &name) {
             continue;
         }
         let link_meta = fs_err::symlink_metadata(input)?;
@@ -288,7 +288,7 @@ fn resolve_destination(
 ) -> Result<Option<Utf8PathBuf>> {
     crate::filter::safe_entry_path(&entry.name)?;
 
-    if !crate::filter::should_extract(&entry.name, &opts.includes, &opts.excludes) {
+    if !crate::filter::is_selected(&entry.name, opts) {
         return Ok(None);
     }
 
@@ -454,10 +454,7 @@ pub fn decompress_to_writer<W: std::io::Write>(
             )
         })?;
 
-        if entry.is_directory {
-            return Ok(true);
-        }
-        if !crate::filter::should_extract(&entry.name, &opts.includes, &opts.excludes) {
+        if !crate::filter::is_selected(&entry.name, opts) || entry.is_directory {
             return Ok(true);
         }
         if opts.no_directory {

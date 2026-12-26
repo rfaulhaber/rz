@@ -30,6 +30,9 @@ pub enum Error {
     #[error("invalid exclude pattern: {0}")]
     InvalidExcludePattern(String),
 
+    #[error("no entry matches {0}")]
+    NoMatchingEntry(String),
+
     #[error("file already exists: {0} (use --force to overwrite)")]
     FileExists(Utf8PathBuf),
 

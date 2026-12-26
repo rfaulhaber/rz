@@ -549,7 +549,7 @@ fn resolve_destination(
     // Reject entries that attempt path traversal.
     filter::safe_entry_path(name.as_str())?;
 
-    if !filter::should_extract(name.as_str(), &opts.includes, &opts.excludes) {
+    if !filter::is_selected(name.as_str(), opts) {
         return Ok(None);
     }
 
@@ -675,7 +675,7 @@ pub fn decompress_to_writer<W: std::io::Write>(
         // Reject entries that attempt path traversal.
         filter::safe_entry_path(name.as_str())?;
 
-        if !filter::should_extract(name.as_str(), &opts.includes, &opts.excludes) {
+        if !filter::is_selected(name.as_str(), opts) {
             continue;
         }
 
