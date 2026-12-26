@@ -1021,7 +1021,7 @@ fn zip_rewrite_with(
             }
             PlannedZipEntry::File { name, fs_path } => {
                 let meta = filter::input_metadata(fs_path, opts.follow_symlinks)?;
-                dst.start_file(name, crate::zip::with_unix_mode(options, &meta)?)?;
+                dst.start_file(name, crate::zip::with_file_metadata(options, &meta)?)?;
                 let mut f = fs_err::File::open(fs_path)?;
                 let size = std::io::copy(&mut f, &mut dst)?;
                 opts.progress.set_entry(name);

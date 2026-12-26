@@ -12,18 +12,24 @@ use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 // ── Compress ──────────────────────────────────────────────────────────────────
 
-/// Apply source-file metadata from `meta` to a zip `FileOptions`: the Unix
-/// permission bits (notably the executable bit) on Unix, and the modification
-/// time everywhere — the crate's default stamps the moment of compression,
-/// which discards the source mtime entirely.
+/// Files of this size and up are declared as large, which gives them 64-bit size
+/// fields.  The declaration has to come before the data, and without it an
+/// entry must stay below 4 GiB both before and after compression.  The margin
+/// is for data that grows when it is compressed.
+const LARGE_FILE_SIZE: u64 = zip::ZIP64_BYTES_THR - 16 * 1024 * 1024;
+
+/// Apply source-file metadata from `meta` to a zip `FileOptions`: whether the
+/// file is large, the Unix permission bits (notably the executable bit) on
+/// Unix, and the modification time everywhere — the crate's default stamps the
+/// moment of compression, which discards the source mtime entirely.
 ///
 /// Not used for symlink entries: the `zip` crate sets their mode (`S_IFLNK`)
 /// itself, and overriding it would break symlink round-tripping.
-pub(crate) fn with_unix_mode<'k>(
+pub(crate) fn with_file_metadata<'k>(
     options: zip::write::FileOptions<'k, 'k, ()>,
     meta: &std::fs::Metadata,
 ) -> Result<FullFileOptions<'k, 'k>> {
-    let options = with_mtime(options, meta)?;
+    let options = with_mtime(options, meta)?.large_file(meta.len() >= LARGE_FILE_SIZE);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -195,12 +201,12 @@ fn write_archive(
                 write_symlink_entry(&mut zip, input, &name, options, opts)?;
             } else if meta.is_dir() {
                 if opts.no_recursion {
-                    zip.add_directory(format!("{name}/"), with_unix_mode(options, &meta)?)?;
+                    zip.add_directory(format!("{name}/"), with_file_metadata(options, &meta)?)?;
                 } else {
                     add_dir_walked(&mut zip, input, &name, options, opts)?;
                 }
             } else if !filter::skip_unarchivable_special(&meta, &name) {
-                zip.start_file(&name, with_unix_mode(options, &meta)?)?;
+                zip.start_file(&name, with_file_metadata(options, &meta)?)?;
                 let mut f = fs_err::File::open(input)?;
                 let size = io::copy(&mut f, &mut zip)?;
                 opts.progress.set_entry(&name);
@@ -215,12 +221,12 @@ fn write_archive(
                 write_symlink_entry(&mut zip, input, &name, base_options, opts)?;
             } else if meta.is_dir() {
                 if opts.no_recursion {
-                    zip.add_directory(format!("{name}/"), with_unix_mode(base_options, &meta)?)?;
+                    zip.add_directory(format!("{name}/"), with_file_metadata(base_options, &meta)?)?;
                 } else {
                     add_dir_walked(&mut zip, input, &name, base_options, opts)?;
                 }
             } else if !filter::skip_unarchivable_special(&meta, &name) {
-                zip.start_file(&name, with_unix_mode(base_options, &meta)?)?;
+                zip.start_file(&name, with_file_metadata(base_options, &meta)?)?;
                 let mut f = fs_err::File::open(input)?;
                 let size = io::copy(&mut f, &mut zip)?;
                 opts.progress.set_entry(&name);
@@ -259,7 +265,7 @@ fn add_dir_walked<'k>(
             if !entry.is_dir && filter::skip_unarchivable_special(&meta, &entry.archive_name) {
                 return Ok(());
             }
-            let entry_options = with_unix_mode(options, &meta)?;
+            let entry_options = with_file_metadata(options, &meta)?;
             if entry.is_dir {
                 zip.add_directory(format!("{}/", entry.archive_name), entry_options)?;
             } else {
@@ -867,4 +873,38 @@ fn dos_to_epoch(dt: zip::DateTime) -> Option<u64> {
     local_to_epoch(time::PrimitiveDateTime::new(date, time))?
         .try_into()
         .ok()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// A file is declared as large before its data is written, so the size has
+    /// to come from its metadata.  The sparse files here take up no space.
+    #[test]
+    fn declares_files_over_4_gib_as_large() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir()?;
+        for (size, large) in [(GIB, false), (4 * GIB - 1, true), (5 * GIB, true)] {
+            let path = dir.path().join("file");
+            let file = fs_err::File::create(&path)?;
+            file.set_len(size)?;
+
+            let mut zip = ZipWriter::new(io::Cursor::new(Vec::new()));
+            let options = with_file_metadata(SimpleFileOptions::default(), &file.metadata()?)?;
+            zip.start_file("file", options)?;
+            zip.write_all(b"x")?;
+            let bytes = zip.finish()?.into_inner();
+
+            // The local header holds a zip64 extra field only for large files.
+            let zip64_field = [0x01, 0x00, 0x10, 0x00];
+            assert_eq!(
+                bytes.windows(4).any(|w| w == zip64_field),
+                large,
+                "size {size}"
+            );
+        }
+        Ok(())
+    }
 }
