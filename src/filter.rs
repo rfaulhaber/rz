@@ -1365,7 +1365,7 @@ fn unpack_tar_entries<R: std::io::Read>(
                 gid: header.gid().ok(),
             });
         } else if entry_type == tar::EntryType::Link {
-            unpack_hard_link(&entry, output, &dest, opts)?;
+            unpack_hard_link(&entry, output, &dest, &written, opts)?;
             written.insert(dest);
         } else {
             // Targets are arbitrary bytes, and a legitimate archive can hold
@@ -1450,10 +1450,13 @@ fn apply_deferred_dir(dir: &DeferredDir, opts: &DecompressOpts<'_>) -> Result<()
 /// The target goes through the same rewrite chain as the entry path, so
 /// `--strip-components` and `--rename` leave the link pointing at the archive's
 /// own copy rather than at a path that no longer exists.
+///
+/// `written` holds the destinations this run has already extracted.
 fn unpack_hard_link<R: std::io::Read>(
     entry: &tar::Entry<'_, R>,
     output: &Utf8Path,
     dest: &Utf8Path,
+    written: &std::collections::HashSet<Utf8PathBuf>,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
     let target = entry
@@ -1469,6 +1472,16 @@ fn unpack_hard_link<R: std::io::Read>(
     })?;
 
     let source = output.join(resolved);
+    // `--no-directory` and rename rules can give the link its target's name.
+    // The extracted target then already is what the link stands for.
+    if source == dest {
+        if written.contains(dest) {
+            return Ok(());
+        }
+        return Err(Error::Io(std::io::Error::other(format!(
+            "`{dest}` is a hard link to `{target}`, which was not extracted"
+        ))));
+    }
     // Linking to a symlink puts the same relative target in another directory.
     if fs_err::symlink_metadata(&source).is_ok_and(|m| m.is_symlink()) {
         let target = fs_err::read_link(&source)?;
