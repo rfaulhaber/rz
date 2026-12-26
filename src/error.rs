@@ -102,6 +102,13 @@ pub enum Error {
     #[error("convert: input and output resolve to the same path: {0}")]
     ConvertSamePath(Utf8PathBuf),
 
+    #[error("convert: cannot delete the extracted files in `{path}`: {source}")]
+    ConvertLeftovers {
+        path: Utf8PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     #[error("convert: cannot infer output format; specify --to or --output with an extension")]
     ConvertCannotInferOutputFormat,
 

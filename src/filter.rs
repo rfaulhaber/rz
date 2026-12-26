@@ -906,7 +906,7 @@ impl<R: std::io::Read> std::io::Read for ExactReader<R> {
 }
 
 /// Print a warning to stderr.
-fn warn(message: &str) {
+pub fn warn(message: &str) {
     use std::io::Write;
 
     let mut stderr = std::io::stderr().lock();

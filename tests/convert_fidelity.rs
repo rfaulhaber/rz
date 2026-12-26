@@ -244,3 +244,50 @@ fn epoch_mtimes_survive_tar_conversions_exactly() -> TestResult {
     assert_eq!(*mtime, 0, "epoch mtime must survive conversion exactly");
     Ok(())
 }
+
+/// Convert extracts into the system temporary directory, and a read-only
+/// directory in the archive must not keep that copy from being deleted.
+#[cfg(unix)]
+#[test]
+fn convert_deletes_extracted_read_only_directories() -> TestResult {
+    let (_guard, tmp) = temp_dir()?;
+    let scratch = tmp.join("scratch");
+    fs_err::create_dir(&scratch)?;
+
+    let mut builder = tar::Builder::new(Vec::new());
+    for name in ["ro/", "ro/sub/"] {
+        let mut dir = tar::Header::new_gnu();
+        dir.set_entry_type(tar::EntryType::Directory);
+        dir.set_size(0);
+        dir.set_mode(0o555);
+        dir.set_mtime(1_000_000_000);
+        builder.append_data(&mut dir, name, std::io::empty())?;
+    }
+    let mut file = tar::Header::new_gnu();
+    file.set_size(6);
+    file.set_mode(0o600);
+    file.set_mtime(1_000_000_000);
+    builder.append_data(&mut file, "ro/sub/secret", b"secret".as_slice())?;
+    let src = tmp.join("src.tar");
+    fs_err::write(&src, builder.into_inner()?)?;
+
+    // The second conversion fails after extracting, because zstd has no level 19.
+    for (args, succeeds) in [
+        (["--to", "zip", "--level", "6"], true),
+        (["--to", "tar-zst", "--level", "19"], false),
+    ] {
+        let out = Command::new(rz_bin())
+            .env("TMPDIR", scratch.as_str())
+            .args(["convert", src.as_str()])
+            .args(args)
+            .output()?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), succeeds, "{args:?}: {stderr}");
+        assert_eq!(
+            fs_err::read_dir(&scratch)?.count(),
+            0,
+            "{args:?} left extracted files behind",
+        );
+    }
+    Ok(())
+}
