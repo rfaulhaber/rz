@@ -16,6 +16,7 @@ cargo build                    # build
 cargo clippy                   # lint (strict — see below)
 cargo nextest run              # test (nextest is in the dev shell)
 cargo nextest run test_name    # run a single test
+RZ_REQUIRE_TOOLS=1 cargo nextest run --test external_tools  # compare with unzip, 7z, ...; without the variable, missing tools are skipped
 cargo run -- compress -h       # run with args
 nix build                      # reproducible build via flake
 nix develop                    # enter dev shell (rust toolchain + rust-analyzer + nextest)

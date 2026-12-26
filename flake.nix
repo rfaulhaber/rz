@@ -52,6 +52,8 @@
             cargo = toolchain;
             rustc = toolchain;
           };
+          # Compared with `rz` in tests/external_tools.rs.
+          testTools = with pkgs; [bzip2 gzip p7zip unzip xz zip zstd];
           buildRz = features:
             rustPlatform.buildRustPackage {
               buildFeatures = features;
@@ -61,6 +63,8 @@
               cargoLock.lockFile = ./Cargo.lock;
               nativeBuildInputs = [pkgs.pkg-config];
               buildInputs = [pkgs.zstd];
+              nativeCheckInputs = testTools;
+              env.RZ_REQUIRE_TOOLS = "1";
             };
           features = ["xz2" "bzip2"];
           combinations = list:
@@ -89,6 +93,10 @@
             rust-analyzer
             cargo-nextest
             cargo-release
+            p7zip
+            unzip
+            zip
+            zstd
           ];
         };
       };
