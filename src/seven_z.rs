@@ -2,7 +2,7 @@ use std::cell::RefCell;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
-use sevenz_rust2::{ArchiveEntry, EncoderConfiguration, EncoderMethod, Password};
+use sevenz_rust2::{ArchiveEntry, ArchiveReader, EncoderConfiguration, EncoderMethod, Password};
 
 use crate::error::{Error, Result};
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
@@ -230,24 +230,23 @@ pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>
     let parked: RefCell<Option<Error>> = RefCell::new(None);
     let deferred_dirs: RefCell<Vec<(Utf8PathBuf, u32)>> = RefCell::new(Vec::new());
 
-    let walked = sevenz_rust2::decompress_with_extract_fn_and_password(
-        file,
-        output,
-        password,
-        |entry, reader, _entry_dest| {
-            match extract_entry(entry, reader, output, opts, &deferred_dirs) {
-                Ok(keep_walking) => Ok(keep_walking),
-                Err(e) => {
-                    let msg = e.to_string();
-                    *parked.borrow_mut() = Some(e);
-                    Err(sevenz_rust2::Error::Io(
-                        std::io::Error::other(msg),
-                        entry.name.clone().into(),
-                    ))
-                }
+    fs_err::create_dir_all(output)?;
+    // The crate's `decompress_*` helpers refuse any entry whose name leads to an
+    // existing symlink, before the overwrite options get a say.  Names and
+    // links are checked in `extract_entry` instead.
+    let walked = ArchiveReader::new(file, password)?.for_each_entries(|entry, reader| {
+        match extract_entry(entry, reader, output, opts, &deferred_dirs) {
+            Ok(keep_walking) => Ok(keep_walking),
+            Err(e) => {
+                let msg = e.to_string();
+                *parked.borrow_mut() = Some(e);
+                Err(sevenz_rust2::Error::Io(
+                    std::io::Error::other(msg),
+                    entry.name.clone().into(),
+                ))
             }
-        },
-    );
+        }
+    });
 
     if let Some(e) = parked.into_inner() {
         return Err(e);
@@ -273,12 +272,8 @@ pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>
 
 /// Resolve one 7z entry against the output root and write it out.
 ///
-/// sevenz-rust2 hands the extract callback `<output>/<entry name>` — the
-/// entry's own destination, derived from the raw archive name with no traversal
-/// filtering — rather than the output root.  Every path is therefore resolved
-/// against `output` here, and `default_entry_extract_fn` is never delegated to:
-/// it would re-derive the destination from the unrewritten name, ignoring
-/// `--rename`/`--prefix` and the overwrite guards below.
+/// sevenz-rust2 passes entry names on exactly as the archive has them, so this
+/// is where they are checked, rewritten and resolved against `output`.
 ///
 /// The returned bool tells sevenz-rust2 the entry is fully handled; a skipped
 /// entry still counts as handled, so this is always `true`.
@@ -461,38 +456,33 @@ pub fn decompress_to_writer<W: std::io::Write>(
         .as_deref()
         .map(Password::from)
         .unwrap_or_else(Password::empty);
-    sevenz_rust2::decompress_with_extract_fn_and_password(
-        file,
-        ".",
-        password,
-        |entry, reader, _dest| {
-            // Reject entries that attempt path traversal.
-            crate::filter::safe_entry_path(&entry.name).map_err(|e| {
-                sevenz_rust2::Error::Io(
-                    std::io::Error::other(e.to_string()),
-                    entry.name.clone().into(),
-                )
-            })?;
+    ArchiveReader::new(file, password)?.for_each_entries(|entry, reader| {
+        // Reject entries that attempt path traversal.
+        crate::filter::safe_entry_path(&entry.name).map_err(|e| {
+            sevenz_rust2::Error::Io(
+                std::io::Error::other(e.to_string()),
+                entry.name.clone().into(),
+            )
+        })?;
 
-            if entry.is_directory {
-                return Ok(true);
-            }
-            if !crate::filter::should_extract(&entry.name, &opts.includes, &opts.excludes) {
-                return Ok(true);
-            }
-            if opts.no_directory {
-                let display_name = Utf8Path::new(&entry.name)
-                    .file_name()
-                    .unwrap_or(&entry.name);
-                opts.progress.set_entry(display_name);
-            } else {
-                opts.progress.set_entry(&entry.name);
-            }
-            std::io::copy(reader, writer)
-                .map_err(|e| sevenz_rust2::Error::Io(e, "decompress to writer".into()))?;
-            Ok(true) // skip default extraction
-        },
-    )?;
+        if entry.is_directory {
+            return Ok(true);
+        }
+        if !crate::filter::should_extract(&entry.name, &opts.includes, &opts.excludes) {
+            return Ok(true);
+        }
+        if opts.no_directory {
+            let display_name = Utf8Path::new(&entry.name)
+                .file_name()
+                .unwrap_or(&entry.name);
+            opts.progress.set_entry(display_name);
+        } else {
+            opts.progress.set_entry(&entry.name);
+        }
+        std::io::copy(reader, writer)
+            .map_err(|e| sevenz_rust2::Error::Io(e, "decompress to writer".into()))?;
+        Ok(true)
+    })?;
     Ok(())
 }
 
@@ -505,18 +495,13 @@ pub fn test(
 ) -> Result<()> {
     let file = fs_err::File::open(input)?;
     let pwd = password.map_or_else(Password::empty, Password::from);
-    sevenz_rust2::decompress_with_extract_fn_and_password(
-        file,
-        ".",
-        pwd,
-        |entry, reader, _dest| {
-            progress.set_entry(&entry.name);
-            let written = std::io::copy(reader, &mut std::io::sink())
-                .map_err(|e| sevenz_rust2::Error::Io(e, "test: reading entry".into()))?;
-            progress.inc(written);
-            Ok(true) // skip default extraction
-        },
-    )?;
+    ArchiveReader::new(file, pwd)?.for_each_entries(|entry, reader| {
+        progress.set_entry(&entry.name);
+        let written = std::io::copy(reader, &mut std::io::sink())
+            .map_err(|e| sevenz_rust2::Error::Io(e, "test: reading entry".into()))?;
+        progress.inc(written);
+        Ok(true)
+    })?;
     Ok(())
 }
 
