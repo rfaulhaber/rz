@@ -223,7 +223,7 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["force", "no_overwrite", "keep_newer"])]
         suffix: Option<String>,
 
-        /// Restore original file permissions from archive metadata
+        /// Restore permissions exactly as recorded, ignoring the umask
         #[arg(short = 'P', long)]
         preserve_permissions: bool,
 

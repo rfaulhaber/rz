@@ -148,7 +148,7 @@ rz decompress mydir.tar.gz -j
 rz decompress mydir.tar.gz --backup
 rz decompress mydir.tar.gz --suffix .orig
 
-# Restore original file permissions from archive metadata
+# Restore permissions exactly as recorded (by default the umask applies)
 rz decompress mydir.tar.gz -P
 
 # Dry run: show what would be extracted without writing to disk

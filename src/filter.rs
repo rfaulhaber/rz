@@ -1094,9 +1094,9 @@ pub fn count_tar_entries<R: std::io::Read>(
 /// The process umask, read once per process.
 ///
 /// umask(2) can only be read by writing it, so set-and-restore.  The scratch
-/// value is visible to other threads for a moment, but tar extraction is the
-/// only operation running when this is first called and it creates files
-/// serially, so nothing can race the window in practice.
+/// value is visible to other threads for a moment, so this must not be called
+/// while another thread creates files.  Tar extraction is serial, and zip
+/// extraction calls this only once its worker threads are done.
 #[cfg(unix)]
 fn process_umask() -> u32 {
     use std::sync::OnceLock;
@@ -1107,6 +1107,95 @@ fn process_umask() -> u32 {
         unsafe { libc::umask(mask) };
         mask as u32
     })
+}
+
+/// The mode to give an extracted entry: exactly the recorded one under `-P`,
+/// otherwise the permission bits masked by the umask.
+#[cfg(unix)]
+fn extracted_mode(recorded: u32, opts: &DecompressOpts<'_>) -> u32 {
+    if opts.preserve_permissions {
+        recorded & 0o7777
+    } else {
+        recorded & 0o777 & !process_umask()
+    }
+}
+
+/// Create the file a zip or 7z entry extracts to, replacing any file or link
+/// that has its name.
+///
+/// Opening with the recorded mode makes the kernel apply the umask, and keeps
+/// the content from ever being readable by someone the finished file excludes.
+/// An existing file is replaced rather than truncated because it may be
+/// read-only, and because truncating would keep its old mode.
+pub(crate) fn create_extracted_file(path: &Utf8Path, mode: Option<u32>) -> Result<fs_err::File> {
+    if fs_err::symlink_metadata(path).is_ok_and(|m| !m.is_dir()) {
+        fs_err::remove_file(path)?;
+    }
+    let mut options = fs_err::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use fs_err::os::unix::fs::OpenOptionsExt;
+        options.mode(mode & 0o777);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    Ok(options.open(path)?)
+}
+
+/// Under `-P`, give a finished file its exact recorded mode, including the bits
+/// that creating it could not set.
+pub(crate) fn preserve_file_mode(
+    file: &fs_err::File,
+    mode: Option<u32>,
+    opts: &DecompressOpts<'_>,
+) -> Result<()> {
+    #[cfg(unix)]
+    if opts.preserve_permissions
+        && let Some(mode) = mode
+    {
+        file.set_permissions(std::fs::Permissions::from_mode(mode & 0o7777))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (file, mode, opts);
+    Ok(())
+}
+
+/// Destinations of an archive's directory entries, relative to the output
+/// directory, with their recorded modes.
+pub(crate) type DirModes = Vec<(Utf8PathBuf, u32)>;
+
+/// Apply recorded directory modes once extraction is over, so that a read-only
+/// directory cannot block its own contents.
+///
+/// Callers run this after a failed extraction too: a private directory may
+/// already hold files, and it was created with the default mode.
+pub(crate) fn restore_dir_modes(
+    mut dirs: DirModes,
+    output: &Utf8Path,
+    opts: &DecompressOpts<'_>,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        // Children first, while their parents are still accessible.
+        dirs.sort_by(|a, b| b.0.cmp(&a.0));
+        for (dest, mode) in dirs {
+            let path = output.join(dest);
+            // The extraction may not have reached this directory, or its name
+            // may belong to a symlink, which chmod would follow.
+            if !fs_err::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let mode = extracted_mode(mode, opts);
+            fs_err::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        dirs.clear();
+        let _ = (output, opts);
+    }
+    Ok(())
 }
 
 /// Extract entries from a tar archive, honouring exclude patterns and
@@ -1330,15 +1419,8 @@ fn apply_deferred_dir(dir: &DeferredDir, opts: &DecompressOpts<'_>) -> Result<()
             }
         }
         if let Some(mode) = dir.mode {
-            let mode = if opts.preserve_permissions {
-                mode
-            } else {
-                (mode & 0o777) & !process_umask()
-            };
-            fs_err::set_permissions(
-                &dir.dest,
-                std::fs::Permissions::from_mode(mode & 0o7777),
-            )?;
+            let mode = extracted_mode(mode, opts);
+            fs_err::set_permissions(&dir.dest, std::fs::Permissions::from_mode(mode))?;
         }
     }
     #[cfg(not(unix))]
