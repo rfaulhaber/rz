@@ -1150,10 +1150,13 @@ pub fn list_tar_entries<R: std::io::Read>(
                 .map(|t| t.to_string_lossy().into_owned()),
             _ => None,
         };
+        // Not the size in the header: a PAX record can override it, and for a
+        // sparse file it leaves out the holes.
+        let size = entry.size();
         let header = entry.header();
         entries.push(crate::Entry {
             path,
-            size: header.size()?,
+            size,
             mtime: header.mtime()?,
             mode: header.mode()?,
             is_dir: header.entry_type().is_dir(),
@@ -1224,7 +1227,7 @@ pub fn count_tar_entries<R: std::io::Read>(
         let entry = entry?;
         // Saturating to guard against adversarial archives with absurd
         // header-declared sizes summing past u64::MAX.
-        total_uncompressed = total_uncompressed.saturating_add(entry.header().size()?);
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
         entry_count = entry_count.saturating_add(1);
     }
     finish_stream(archive)?;
@@ -1487,7 +1490,7 @@ fn unpack_tar_entries<R: std::io::Read>(
         }
 
         opts.progress.set_entry(dest_path.as_str());
-        let size = entry.header().size().unwrap_or(0);
+        let size = entry.size();
         if is_dir {
             // Create permissively now, record the header metadata for later:
             // tar-rs's Entry::unpack chmods a directory immediately (even
