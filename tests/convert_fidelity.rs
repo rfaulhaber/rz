@@ -291,3 +291,31 @@ fn convert_deletes_extracted_read_only_directories() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn convert_orders_top_level_entries_by_name() -> TestResult {
+    let (_guard, tmp) = temp_dir()?;
+    let input = tmp.join("in.tar");
+    let output = tmp.join("out.tar.gz");
+    // Shuffled, because some filesystems list files in the order they were
+    // created and others in reverse.
+    let mut builder = tar::Builder::new(fs_err::File::create(&input)?);
+    for i in 0..20 {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(0);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, format!("f{:02}", i * 7 % 20), std::io::empty())?;
+    }
+    builder.finish()?;
+
+    run(&["convert", input.as_str(), "-o", output.as_str()])?;
+
+    let listing = run(&["list", output.as_str()])?;
+    let names: Vec<String> = String::from_utf8(listing.stdout)?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let expected: Vec<String> = (0..20).map(|i| format!("f{i:02}")).collect();
+    assert_eq!(names, expected);
+    Ok(())
+}

@@ -1419,6 +1419,8 @@ fn convert_through(
             .map_err(|e| Error::InvalidUtf8Path(e.into_path_buf().display().to_string()))?;
         children.push(utf8);
     }
+    // The filesystem lists them in an order of its own.
+    children.sort();
 
     let comp_opts = CompressOpts::new(level, globset::GlobSet::empty());
     dispatch_compress(fmt_out, &children, output_path, &comp_opts)
