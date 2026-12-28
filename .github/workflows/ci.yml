@@ -54,7 +54,7 @@ jobs:
         run: cargo build --release ${{ matrix.features }}
 
       - name: Test
-        run: cargo test ${{ matrix.features }}
+        run: cargo test --no-fail-fast ${{ matrix.features }}
         env:
           # Fail, rather than skip, when a tool that `rz` is compared with is
           # missing from the runner.
