@@ -58,7 +58,8 @@ the whole archive. A terminal/empty stdin yields `Error::NoInput` instead of han
   temporary file beside it and is renamed into place, keeping the old file's mode; `FileId` keeps
   the walk from archiving its own output
 - `src/member_reader.rs` — `GzReader` / `BzReader`: multi-member gzip and bzip2 decoding
-- `src/progress.rs` — `ProgressReport` trait, `BarProgress`, `NoProgress`, `VerboseReport` decorator
+- `src/progress.rs` — `ProgressReport` trait, `BarProgress`, `NoProgress`, `VerboseReport` decorator,
+  `ArchiveFile` (reports how much of an archive has been read; open archives with it to extract or test)
 
 ## Enforced Conventions (clippy + clippy.toml)
 

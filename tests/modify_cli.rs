@@ -556,3 +556,90 @@ fn tar_gz_append_cleans_up_temp_file_when_walk_fails_midway() -> TestResult {
     );
     Ok(())
 }
+
+// ── zip: comment and directories ─────────────────────────────────────────────
+
+fn zip_comment(archive: &Utf8Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    Ok(zip::ZipArchive::new(fs_err::File::open(archive)?)?
+        .comment()
+        .to_vec())
+}
+
+#[test]
+fn zip_rewrites_keep_the_archive_comment() -> TestResult {
+    let guard = tempfile::tempdir()?;
+    let tmp = Utf8PathBuf::try_from(guard.path().to_path_buf())?;
+    let archive = tmp.join("a.zip");
+    // Not UTF-8: old tools write comments in whatever encoding they use.
+    let comment = b"built by caf\xe9";
+    let mut zip = zip::ZipWriter::new(fs_err::File::create(&archive)?);
+    for name in ["one", "two"] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())?;
+    }
+    zip.set_raw_comment(comment.to_vec().into())?;
+    zip.finish()?;
+    fs_err::write(tmp.join("new"), "x")?;
+
+    let new = tmp.join("new");
+    for args in [
+        ["append", archive.as_str(), new.as_str()],
+        ["remove", archive.as_str(), "one"],
+    ] {
+        let out = run(&args)?;
+        assert!(out.status.success(), "{args:?}: {}", stderr_of(&out));
+        assert_eq!(zip_comment(&archive)?, comment, "after {args:?}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn zip_append_stores_directories() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let guard = tempfile::tempdir()?;
+    let tmp = Utf8PathBuf::try_from(guard.path().to_path_buf())?;
+    let archive = tmp.join("a.zip");
+    let dir = tmp.join("d");
+    fs_err::create_dir_all(dir.join("empty"))?;
+    fs_err::write(dir.join("f"), "x")?;
+    fs_err::set_permissions(dir.join("empty"), std::fs::Permissions::from_mode(0o700))?;
+    fs_err::write(tmp.join("first"), "x")?;
+    let first = tmp.join("first");
+    let out = run(&["compress", first.as_str(), "-o", archive.as_str()])?;
+    assert!(out.status.success(), "{}", stderr_of(&out));
+
+    // The second time replaces every entry of the first.
+    for _ in 0..2 {
+        let out = run(&["append", archive.as_str(), dir.as_str()])?;
+        assert!(out.status.success(), "{}", stderr_of(&out));
+        assert_eq!(zip_names(&archive)?, ["d/", "d/empty/", "d/f", "first"]);
+    }
+    let mut zip = zip::ZipArchive::new(fs_err::File::open(&archive)?)?;
+    let mode = zip.by_name("d/empty/")?.unix_mode();
+    assert_eq!(mode.map(|m| m & 0o777), Some(0o700));
+    Ok(())
+}
+
+#[test]
+fn zip_update_leaves_unchanged_directories_alone() -> TestResult {
+    let guard = tempfile::tempdir()?;
+    let tmp = Utf8PathBuf::try_from(guard.path().to_path_buf())?;
+    let archive = tmp.join("a.zip");
+    let dir = tmp.join("d");
+    fs_err::create_dir_all(dir.join("empty"))?;
+    let out = run(&["compress", dir.as_str(), "-o", archive.as_str()])?;
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let before = fs_err::read(&archive)?;
+
+    let out = run(&["update", archive.as_str(), dir.as_str()])?;
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert!(fs_err::read(&archive)? == before, "the archive was rewritten");
+
+    fs_err::create_dir(dir.join("later"))?;
+    let out = run(&["update", archive.as_str(), dir.as_str()])?;
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let names = zip_names(&archive)?;
+    assert!(names.contains(&"d/later/".to_owned()), "{names:?}");
+    Ok(())
+}

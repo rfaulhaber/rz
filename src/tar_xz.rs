@@ -5,6 +5,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use crate::error::Result;
 use crate::filter;
 use crate::output::create_archive;
+use crate::progress::ArchiveFile;
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 /// Validate the requested xz preset.
@@ -65,7 +66,7 @@ fn write_archive<W: std::io::Write>(
 // ── Decompress ────────────────────────────────────────────────────────────────
 
 pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>) -> Result<()> {
-    let archive = open_archive(input)?;
+    let archive = archive_from_reader(ArchiveFile::open(input, opts.progress)?);
     filter::unpack_tar_filtered(archive, output, opts)?;
     Ok(())
 }
@@ -101,7 +102,7 @@ pub fn decompress_to_writer<W: std::io::Write>(
     writer: &mut W,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
-    let archive = open_archive(input)?;
+    let archive = archive_from_reader(ArchiveFile::open(input, opts.progress)?);
     filter::extract_tar_to_writer(archive, writer, opts)
 }
 
@@ -130,14 +131,14 @@ pub fn decompress_reader_to_writer<R: std::io::Read, W: std::io::Write>(
 // ── Test ──────────────────────────────────────────────────────────────────────
 
 pub fn test(input: &Utf8Path, progress: &dyn crate::progress::ProgressReport) -> Result<()> {
-    let archive = open_archive(input)?;
+    let archive = archive_from_reader(ArchiveFile::open(input, progress)?);
     filter::verify_tar_entries(archive, progress)
 }
 
 // ── List ──────────────────────────────────────────────────────────────────────
 
 pub fn list(input: &Utf8Path) -> Result<Vec<Entry>> {
-    let archive = open_archive(input)?;
+    let archive = archive_from_reader(fs_err::File::open(input)?);
     filter::list_tar_entries(archive)
 }
 
@@ -161,7 +162,7 @@ pub fn test_from_reader<R: std::io::Read>(
 pub fn info(input: &Utf8Path) -> Result<ArchiveInfo> {
     let compressed_size = fs_err::metadata(input)?.len();
 
-    let archive = open_archive(input)?;
+    let archive = archive_from_reader(fs_err::File::open(input)?);
     let (entry_count, total_uncompressed) = filter::count_tar_entries(archive)?;
 
     Ok(ArchiveInfo {
@@ -216,8 +217,7 @@ pub fn info_from_reader<R: std::io::Read>(reader: R) -> Result<ArchiveInfo> {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Wrap an arbitrary reader in a tar archive with streaming xz decompression.
-/// Mirrors `open_archive` but for an in-hand reader (stdin) rather than a path.
+/// Wrap a reader in a tar archive with streaming xz decompression.
 #[cfg(feature = "xz2")]
 fn archive_from_reader<R: std::io::Read>(
     reader: R,
@@ -230,25 +230,4 @@ fn archive_from_reader<R: std::io::Read>(
     reader: R,
 ) -> tar::Archive<lzma_rust2::XzReader<BufReader<R>>> {
     tar::Archive::new(lzma_rust2::XzReader::new(BufReader::new(reader), true))
-}
-
-/// Open a `.tar.xz` file and return a tar archive with streaming xz decompression.
-#[cfg(feature = "xz2")]
-fn open_archive(
-    input: &Utf8Path,
-) -> Result<tar::Archive<xz2::read::XzDecoder<BufReader<fs_err::File>>>> {
-    let file = fs_err::File::open(input)?;
-    let buf = BufReader::new(file);
-    let decoder = xz2::read::XzDecoder::new_multi_decoder(buf);
-    Ok(tar::Archive::new(decoder))
-}
-
-#[cfg(not(feature = "xz2"))]
-fn open_archive(
-    input: &Utf8Path,
-) -> Result<tar::Archive<lzma_rust2::XzReader<BufReader<fs_err::File>>>> {
-    let file = fs_err::File::open(input)?;
-    let buf = BufReader::new(file);
-    let decoder = lzma_rust2::XzReader::new(buf, true);
-    Ok(tar::Archive::new(decoder))
 }

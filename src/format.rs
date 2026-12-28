@@ -65,16 +65,7 @@ impl Format {
 
     /// Infer format from the first bytes of a file (magic bytes).
     pub fn from_magic(path: &Utf8Path) -> Option<Self> {
-        let kind = infer::get_from_path(path.as_std_path()).ok()??;
-        match kind.mime_type() {
-            "application/gzip" => Some(Self::TarGz),
-            "application/zstd" => Some(Self::TarZst),
-            "application/x-xz" => Some(Self::TarXz),
-            "application/x-bzip2" => Some(Self::TarBz2),
-            "application/zip" => Some(Self::Zip),
-            "application/x-7z-compressed" => Some(Self::SevenZ),
-            _ => None,
-        }
+        Self::from_kind(infer::get_from_path(path.as_std_path()).ok()??)
     }
 
     /// Infer format from an in-memory prefix of the archive (magic bytes).
@@ -85,7 +76,10 @@ impl Format {
     /// (the `ustar` magic sits at offset 257), so a short prefix may return
     /// `None` even for a valid tar; callers fall back to requiring `--format`.
     pub fn from_magic_bytes(buf: &[u8]) -> Option<Self> {
-        let kind = infer::get(buf)?;
+        Self::from_kind(infer::get(buf)?)
+    }
+
+    fn from_kind(kind: infer::Type) -> Option<Self> {
         match kind.mime_type() {
             "application/gzip" => Some(Self::TarGz),
             "application/zstd" => Some(Self::TarZst),

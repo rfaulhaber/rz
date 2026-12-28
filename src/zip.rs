@@ -8,6 +8,7 @@ use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::{Error, Result};
 use crate::filter;
+use crate::progress::ArchiveFile;
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 // ── Compress ──────────────────────────────────────────────────────────────────
@@ -335,7 +336,7 @@ pub(crate) const MAX_SYMLINK_TARGET: u64 = 8 * 1024;
 /// branch renames the original away in between, and acting on the stale
 /// answer used to abort the extraction with NotFound.
 fn extract_symlink_entry(
-    entry: &mut zip::read::ZipFile<'_, fs_err::File>,
+    entry: &mut zip::read::ZipFile<'_, ArchiveFile<'_>>,
     output: &Utf8Path,
     dest_path: &Utf8Path,
 ) -> Result<u64> {
@@ -385,11 +386,11 @@ fn extract_symlink_entry(
 pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>) -> Result<()> {
     let mut archive = ZipArchive::new(fs_err::File::open(input)?)?;
     let shared_metadata = archive.metadata();
-    let (groups, dir_modes) = plan_destinations(&mut archive, opts)?;
+    let (groups, dirs) = plan_destinations(&mut archive, opts)?;
     drop(archive);
 
     let extracted = extract_groups(input, groups, shared_metadata, output, opts);
-    let restored = filter::restore_dir_modes(dir_modes, output, opts);
+    let restored = filter::restore_dir_metadata(dirs, output, opts);
     extracted.and(restored)
 }
 
@@ -408,7 +409,7 @@ fn extract_groups(
     // outcome — including which entry errors — matches a serial run every
     // time.
     if has_ancestor_conflict(&groups) {
-        let file = fs_err::File::open(input)?;
+        let file = ArchiveFile::open(input, opts.progress)?;
         let mut archive = ZipArchive::new(file)?;
         let mut jobs: Vec<(usize, Utf8PathBuf)> = groups
             .into_iter()
@@ -433,8 +434,8 @@ fn extract_groups(
 
     let password = opts.password.clone();
     groups.into_par_iter().try_for_each_init(
-        || -> Option<ZipArchive<fs_err::File>> {
-            let file = fs_err::File::open(input).ok()?;
+        || -> Option<ZipArchive<ArchiveFile<'_>>> {
+            let file = ArchiveFile::open(input, opts.progress).ok()?;
             // SAFETY: metadata was parsed from the same file.
             Some(unsafe { ZipArchive::unsafe_new_with_metadata(file, shared_metadata.clone()) })
         },
@@ -502,23 +503,28 @@ fn has_ancestor_conflict(groups: &[DestGroup]) -> bool {
 fn plan_destinations(
     archive: &mut ZipArchive<fs_err::File>,
     opts: &DecompressOpts<'_>,
-) -> Result<(Vec<DestGroup>, filter::DirModes)> {
+) -> Result<(Vec<DestGroup>, Vec<filter::DirMetadata>)> {
     let mut groups: BTreeMap<Utf8PathBuf, (Vec<usize>, bool, bool)> = BTreeMap::new();
-    // Directory modes for the post-extraction restore pass — the mode word
-    // comes from the central directory, so collecting it here is free.
-    let mut dir_modes = filter::DirModes::new();
+    // For the post-extraction restore pass.  Modes and mtimes come from the
+    // central directory, so collecting them here is free.
+    let mut dirs = Vec::new();
     for index in 0..archive.len() {
         // Raw access: names and directory-ness come from the central directory,
         // so planning costs no decompression and needs no password.
         let entry = archive.by_index_raw(index)?;
         let name = Utf8PathBuf::from(entry.name()?.into_owned());
         let is_dir = entry.is_dir();
-        let unix_mode = recorded_mode(&entry);
+        let mode = recorded_mode(&entry);
+        let mtime = entry_mtime(&entry).recorded();
         drop(entry);
 
         if let Some(dest) = resolve_destination(&name, is_dir, opts)? {
-            if is_dir && let Some(mode) = unix_mode {
-                dir_modes.push((dest.clone(), mode));
+            if is_dir {
+                dirs.push(filter::DirMetadata {
+                    dest: dest.clone(),
+                    mode,
+                    mtime,
+                });
             }
             let group = groups.entry(dest).or_default();
             group.0.push(index);
@@ -535,7 +541,7 @@ fn plan_destinations(
             has_dir,
         })
         .collect();
-    Ok((groups, dir_modes))
+    Ok((groups, dirs))
 }
 
 /// Run one entry name through the filter and rewrite chain, yielding its
@@ -609,7 +615,7 @@ fn canonicalize_dest(path: &Utf8Path) -> Option<Utf8PathBuf> {
 /// Extract a single entry to the destination [`plan_destinations`] resolved for
 /// it, applying the overwrite policy.
 fn extract_entry(
-    archive: &mut ZipArchive<fs_err::File>,
+    archive: &mut ZipArchive<ArchiveFile<'_>>,
     index: usize,
     dest_path: &Utf8Path,
     output: &Utf8Path,
@@ -643,14 +649,23 @@ fn extract_entry(
         }
     }
 
+    // Best effort: a filesystem that refuses timestamps must not fail an
+    // otherwise complete extraction.
+    let times = entry_mtime(&entry).recorded().and_then(filter::file_times);
     if entry.is_symlink() {
         let written = extract_symlink_entry(&mut entry, output, dest_path)?;
+        if let Some(times) = times {
+            let _ = fs_err::set_times_nofollow(&out_path, times);
+        }
         opts.progress.set_entry(dest_path.as_str());
         opts.progress.inc(written);
     } else {
         let mode = recorded_mode(&entry);
         let mut out_file = filter::create_extracted_file(&out_path, mode)?;
         let written = io::copy(&mut entry, &mut out_file)?;
+        if let Some(times) = times {
+            let _ = out_file.set_times(times);
+        }
         filter::preserve_file_mode(&out_file, mode, opts)?;
         opts.progress.set_entry(dest_path.as_str());
         opts.progress.inc(written);
@@ -665,7 +680,7 @@ pub fn decompress_to_writer<W: std::io::Write>(
     writer: &mut W,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
-    let file = fs_err::File::open(input)?;
+    let file = ArchiveFile::open(input, opts.progress)?;
     let mut archive = ZipArchive::new(file)?;
 
     for i in 0..archive.len() {
@@ -696,7 +711,8 @@ pub fn decompress_to_writer<W: std::io::Write>(
             };
 
         opts.progress.set_entry(display_path.as_str());
-        io::copy(&mut entry, writer)?;
+        let written = io::copy(&mut entry, writer)?;
+        opts.progress.inc(written);
     }
     Ok(())
 }
@@ -716,8 +732,8 @@ pub fn test(
 
     let password = password.map(str::to_owned);
     (0..len).into_par_iter().try_for_each_init(
-        || -> Option<ZipArchive<fs_err::File>> {
-            let file = fs_err::File::open(input).ok()?;
+        || -> Option<ZipArchive<ArchiveFile<'_>>> {
+            let file = ArchiveFile::open(input, progress).ok()?;
             // SAFETY: metadata was parsed from the same file.
             Some(unsafe { ZipArchive::unsafe_new_with_metadata(file, shared_metadata.clone()) })
         },
@@ -811,11 +827,11 @@ pub fn info(input: &Utf8Path) -> Result<ArchiveInfo> {
 ///
 /// If no password is supplied but the entry IS encrypted, returns
 /// `Error::PasswordRequired` rather than a cryptic `UnsupportedArchive` error.
-fn open_zip_entry<'a>(
-    archive: &'a mut ZipArchive<fs_err::File>,
+fn open_zip_entry<'a, R: io::Read + io::Seek>(
+    archive: &'a mut ZipArchive<R>,
     index: usize,
     password: Option<&str>,
-) -> Result<zip::read::ZipFile<'a, fs_err::File>> {
+) -> Result<zip::read::ZipFile<'a, R>> {
     if let Some(pwd) = password {
         Ok(archive.by_index_decrypt(index, pwd.as_bytes())?)
     } else {
@@ -841,6 +857,13 @@ pub(crate) struct EntryMtime {
     pub(crate) secs: u64,
     /// False when it comes from the DOS field, which drops the odd second.
     pub(crate) exact: bool,
+}
+
+impl EntryMtime {
+    /// The time to give the extracted file.
+    fn recorded(&self) -> Option<u64> {
+        (self.exact || self.secs != 0).then_some(self.secs)
+    }
 }
 
 /// Read an entry's mtime from the extended timestamp field, or else from the

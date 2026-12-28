@@ -98,3 +98,29 @@ fn files_from_with_real_paths_still_compresses() -> TestResult {
     assert!(archive.as_std_path().exists());
     Ok(())
 }
+
+#[test]
+fn files_from_takes_names_literally() -> TestResult {
+    let (_guard, tmp) = temp_dir()?;
+    let names = [" both ", "#hash", "plain", "trailing "];
+    for name in names {
+        fs_err::write(tmp.join(name), "x")?;
+    }
+    // Whitespace-only and comment lines, indented or not, name nothing.  `./`
+    // is how to name a file that starts with `#`.
+    fs_err::write(
+        tmp.join("list"),
+        " both \n./#hash\nplain\r\ntrailing \n  \n# comment\n  # indented\n",
+    )?;
+    let rz = |args: &[&str]| {
+        Command::new(rz_bin())
+            .current_dir(tmp.as_std_path())
+            .args(args)
+            .output()
+    };
+    let out = rz(&["compress", "-T", "list", "-o", "out.tar"])?;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let listing = String::from_utf8(rz(&["list", "out.tar", "--sort", "name"])?.stdout)?;
+    assert_eq!(listing.lines().collect::<Vec<_>>(), names);
+    Ok(())
+}

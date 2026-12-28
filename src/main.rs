@@ -1402,11 +1402,9 @@ fn convert_through(
     };
     dispatch_decompress(fmt_in, input, tmp_dir, &dec_opts)?;
 
-    // Same story for mtimes: tar restores file mtimes but nothing restores
-    // directory mtimes (writing the children bumps them again), and zip
-    // extraction restores no mtimes at all — so entries of a supposedly
-    // format-only conversion got stamped with the conversion time.  Re-apply
-    // what the source archive itself records.
+    // Same story for mtimes, which extraction restores with exceptions: tar-rs
+    // turns 0 into 1, and links from a 7z keep the time they were created.
+    // Re-apply what the source archive itself records.
     restore_entry_mtimes(tmp_dir, &dispatch_list(fmt_in, input)?)?;
 
     // Compress from the children of tmp_dir so the archive entries are named
@@ -1419,6 +1417,8 @@ fn convert_through(
             .map_err(|e| Error::InvalidUtf8Path(e.into_path_buf().display().to_string()))?;
         children.push(utf8);
     }
+    // The filesystem lists them in an order of its own.
+    children.sort();
 
     let comp_opts = CompressOpts::new(level, globset::GlobSet::empty());
     dispatch_compress(fmt_out, &children, output_path, &comp_opts)

@@ -5,6 +5,7 @@ use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
 use sevenz_rust2::{ArchiveEntry, ArchiveReader, EncoderConfiguration, EncoderMethod, Password};
 
 use crate::error::{Error, Result};
+use crate::progress::ArchiveFile;
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 // ── Compress ──────────────────────────────────────────────────────────────────
@@ -218,7 +219,7 @@ pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>
     if opts.keep_newer {
         return Err(Error::KeepNewerUnsupported("7z".to_owned()));
     }
-    let file = fs_err::File::open(input)?;
+    let file = ArchiveFile::open(input, opts.progress)?;
     let password = opts
         .password
         .as_deref()
@@ -233,7 +234,7 @@ pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>
     let mut archive = ArchiveReader::new(file, password)?;
     // Collected before the walk because it visits directories last, so one that
     // fails would not get to them.
-    let dir_modes = plan_dir_modes(archive.archive(), opts)?;
+    let dirs = plan_dirs(archive.archive(), opts)?;
     // The crate's `decompress_*` helpers refuse any entry whose name leads to an
     // existing symlink, before the overwrite options get a say.  Names and
     // links are checked in `extract_entry` instead.
@@ -251,7 +252,7 @@ pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>
         }
     });
 
-    let restored = crate::filter::restore_dir_modes(dir_modes, output, opts);
+    let restored = crate::filter::restore_dir_metadata(dirs, output, opts);
     if let Some(e) = parked.into_inner() {
         return Err(e);
     }
@@ -259,21 +260,22 @@ pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>
     restored
 }
 
-/// Resolve where every directory entry goes, with the mode it records.
-fn plan_dir_modes(
+/// Resolve where every directory entry goes, with the metadata it records.
+fn plan_dirs(
     archive: &sevenz_rust2::Archive,
     opts: &DecompressOpts<'_>,
-) -> Result<crate::filter::DirModes> {
-    let mut dir_modes = crate::filter::DirModes::new();
+) -> Result<Vec<crate::filter::DirMetadata>> {
+    let mut dirs = Vec::new();
     for entry in archive.files.iter().filter(|entry| entry.is_directory) {
-        if let Some(mode) = entry_unix_mode(entry)
-            && mode & 0xF000 == 0o040000
-            && let Some(dest) = resolve_destination(entry, opts)?
-        {
-            dir_modes.push((dest, mode));
+        if let Some(dest) = resolve_destination(entry, opts)? {
+            dirs.push(crate::filter::DirMetadata {
+                dest,
+                mode: entry_unix_mode(entry).filter(|mode| mode & 0xF000 == 0o040000),
+                mtime: entry_mtime(entry),
+            });
         }
     }
-    Ok(dir_modes)
+    Ok(dirs)
 }
 
 /// Run an entry's name through the filter and rewrite chain, yielding its
@@ -418,6 +420,16 @@ fn skip_entry(reader: &mut dyn std::io::Read) -> Result<bool> {
     Ok(true)
 }
 
+/// The modification time an entry records, in unix seconds.
+fn entry_mtime(entry: &ArchiveEntry) -> Option<u64> {
+    if !entry.has_last_modified_date {
+        return None;
+    }
+    let time: std::time::SystemTime = entry.last_modified_date.into();
+    let since_epoch = time.duration_since(std::time::UNIX_EPOCH);
+    Some(since_epoch.map_or(0, |d| d.as_secs()))
+}
+
 /// Best-effort mtime restoration, matching what sevenz-rust2's default
 /// extractor does.  A filesystem that refuses the timestamp must not fail an
 /// otherwise-complete extraction.
@@ -439,7 +451,7 @@ pub fn decompress_to_writer<W: std::io::Write>(
     if opts.strip_components > 0 {
         return Err(Error::StripComponentsUnsupported("7z".to_owned()));
     }
-    let file = fs_err::File::open(input)?;
+    let file = ArchiveFile::open(input, opts.progress)?;
     let password = opts
         .password
         .as_deref()
@@ -465,8 +477,9 @@ pub fn decompress_to_writer<W: std::io::Write>(
         } else {
             opts.progress.set_entry(&entry.name);
         }
-        std::io::copy(reader, writer)
+        let written = std::io::copy(reader, writer)
             .map_err(|e| sevenz_rust2::Error::Io(e, "decompress to writer".into()))?;
+        opts.progress.inc(written);
         Ok(true)
     })?;
     Ok(())
@@ -479,7 +492,7 @@ pub fn test(
     password: Option<&str>,
     progress: &dyn crate::progress::ProgressReport,
 ) -> Result<()> {
-    let file = fs_err::File::open(input)?;
+    let file = ArchiveFile::open(input, progress)?;
     let pwd = password.map_or_else(Password::empty, Password::from);
     ArchiveReader::new(file, pwd)?.for_each_entries(|entry, reader| {
         progress.set_entry(&entry.name);
@@ -505,18 +518,10 @@ pub fn list(input: &Utf8Path, password: Option<&str>) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for file in &archive.files {
         let path = Utf8PathBuf::from(&file.name);
-        let mtime = if file.has_last_modified_date {
-            let st: std::time::SystemTime = file.last_modified_date.into();
-            st.duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0)
-        } else {
-            0
-        };
         entries.push(Entry {
             path,
             size: file.size,
-            mtime,
+            mtime: entry_mtime(file).unwrap_or(0),
             // Full st_mode from the p7zip unix extension, matching what the
             // zip module reports from its external attributes.
             mode: entry_unix_mode(file).unwrap_or(0),
