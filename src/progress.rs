@@ -1,6 +1,8 @@
 use std::borrow::Cow;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use camino::Utf8Path;
 use indicatif::{ProgressBar, ProgressStyle};
 
 /// Escape control characters in an untrusted archive entry name for terminal
@@ -45,10 +47,14 @@ pub trait ProgressReport: Send + Sync {
     /// Set the total expected byte count (enables percentage + ETA).
     fn set_length(&self, len: u64);
 
-    /// Report that `n` additional bytes have been processed.
+    /// Report that `n` additional bytes of uncompressed data have been
+    /// processed.
     fn inc(&self, n: u64);
 
-    /// Return the accumulated byte count so far.
+    /// Report that `n` additional bytes of the archive file have been read.
+    fn inc_read(&self, _n: u64) {}
+
+    /// Return the bytes reported through [`inc`](Self::inc) so far.
     fn position(&self) -> u64;
 
     /// Report that a named entry is being processed (shown as the bar message).
@@ -78,10 +84,23 @@ impl ProgressReport for NoProgress {
 /// Real progress bar that renders on stderr via `indicatif`.
 pub struct BarProgress {
     bar: ProgressBar,
+    /// Uncompressed bytes so far.
+    processed: AtomicU64,
+    /// Whether the bar stands for the archive bytes read, not for `processed`.
+    measures_reading: bool,
 }
 
 impl BarProgress {
-    /// Create a byte-counting progress bar with a known total (for decompress).
+    fn new(bar: ProgressBar, measures_reading: bool) -> Self {
+        Self {
+            bar,
+            processed: AtomicU64::new(0),
+            measures_reading,
+        }
+    }
+
+    /// Create a progress bar for reading an archive file of `total` bytes.  How
+    /// much data will come out of it is often unknown until the end.
     pub fn bytes(total: u64) -> Self {
         let bar = ProgressBar::new(total);
         bar.set_style(
@@ -89,7 +108,7 @@ impl BarProgress {
                 .template("{bar:40.cyan/blue} {bytes}/{total_bytes} ({eta}) {msg}")
                 .unwrap_or_else(|_| ProgressStyle::default_bar()),
         );
-        Self { bar }
+        Self::new(bar, true)
     }
 
     /// Create a byte-counting progress bar without a known total (for compress).
@@ -101,15 +120,13 @@ impl BarProgress {
                 .unwrap_or_else(|_| ProgressStyle::default_spinner()),
         );
         bar.enable_steady_tick(std::time::Duration::from_millis(120));
-        Self { bar }
+        Self::new(bar, false)
     }
 
     /// Create a hidden progress bar that tracks bytes but renders nothing.
     /// Useful for `--totals` without `--progress`.
     pub fn hidden() -> Self {
-        Self {
-            bar: ProgressBar::hidden(),
-        }
+        Self::new(ProgressBar::hidden(), false)
     }
 }
 
@@ -119,11 +136,20 @@ impl ProgressReport for BarProgress {
     }
 
     fn inc(&self, n: u64) {
-        self.bar.inc(n);
+        self.processed.fetch_add(n, Ordering::Relaxed);
+        if !self.measures_reading {
+            self.bar.inc(n);
+        }
+    }
+
+    fn inc_read(&self, n: u64) {
+        if self.measures_reading {
+            self.bar.inc(n);
+        }
     }
 
     fn position(&self) -> u64 {
-        self.bar.position()
+        self.processed.load(Ordering::Relaxed)
     }
 
     fn set_entry(&self, name: &str) {
@@ -160,6 +186,10 @@ impl ProgressReport for VerboseReport<'_> {
         self.inner.inc(n);
     }
 
+    fn inc_read(&self, n: u64) {
+        self.inner.inc_read(n);
+    }
+
     fn position(&self) -> u64 {
         self.inner.position()
     }
@@ -177,9 +207,57 @@ impl ProgressReport for VerboseReport<'_> {
     }
 }
 
+// ── Archive file ─────────────────────────────────────────────────────────────
+
+/// An archive file that reports how much of it has been read.
+pub(crate) struct ArchiveFile<'a> {
+    file: fs_err::File,
+    progress: &'a dyn ProgressReport,
+}
+
+impl<'a> ArchiveFile<'a> {
+    pub(crate) fn open(path: &Utf8Path, progress: &'a dyn ProgressReport) -> std::io::Result<Self> {
+        let file = fs_err::File::open(path)?;
+        Ok(Self { file, progress })
+    }
+}
+
+impl Read for ArchiveFile<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.progress.inc_read(n as u64);
+        Ok(n)
+    }
+}
+
+impl Seek for ArchiveFile<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::escape_entry_name;
+    use super::{BarProgress, ProgressReport, VerboseReport, escape_entry_name};
+
+    #[test]
+    fn an_archive_bar_follows_the_bytes_read() {
+        let progress = BarProgress::bytes(100);
+        let verbose = VerboseReport::new(&progress);
+        verbose.inc(5000);
+        verbose.inc_read(40);
+        assert_eq!(progress.bar.position(), 40);
+        assert_eq!(verbose.position(), 5000);
+    }
+
+    #[test]
+    fn a_spinner_follows_the_bytes_processed() {
+        let progress = BarProgress::spinner();
+        progress.inc(5000);
+        progress.inc_read(40);
+        assert_eq!(progress.bar.position(), 5000);
+        assert_eq!(progress.position(), 5000);
+    }
 
     #[test]
     fn plain_names_borrow_unchanged() {

@@ -5,6 +5,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use crate::error::Result;
 use crate::filter;
 use crate::output::create_archive;
+use crate::progress::ArchiveFile;
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 // ── Compress ──────────────────────────────────────────────────────────────────
@@ -42,7 +43,7 @@ fn write_archive<W: std::io::Write>(
 // ── Decompress ────────────────────────────────────────────────────────────────
 
 pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>) -> Result<()> {
-    let file = fs_err::File::open(input)?;
+    let file = ArchiveFile::open(input, opts.progress)?;
     let buf = BufReader::new(file);
     decompress_from_reader(buf, output, opts)
 }
@@ -63,7 +64,7 @@ pub fn decompress_to_writer<W: std::io::Write>(
     writer: &mut W,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
-    let file = fs_err::File::open(input)?;
+    let file = ArchiveFile::open(input, opts.progress)?;
     let buf = BufReader::new(file);
     decompress_reader_to_writer(buf, writer, opts)
 }
@@ -80,7 +81,7 @@ pub fn decompress_reader_to_writer<R: std::io::Read, W: std::io::Write>(
 // ── Test ──────────────────────────────────────────────────────────────────────
 
 pub fn test(input: &Utf8Path, progress: &dyn crate::progress::ProgressReport) -> Result<()> {
-    let file = fs_err::File::open(input)?;
+    let file = ArchiveFile::open(input, progress)?;
     let buf = BufReader::new(file);
     let archive = tar::Archive::new(buf);
     filter::verify_tar_entries(archive, progress)

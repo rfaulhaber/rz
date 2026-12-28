@@ -8,6 +8,7 @@ use ruzstd::encoding::CompressionLevel;
 use crate::error::{Error, Result};
 use crate::filter;
 use crate::output::create_archive;
+use crate::progress::{ArchiveFile, NoProgress, ProgressReport};
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 /// Block size for parallel zstd compression (1 MiB).
@@ -100,7 +101,7 @@ fn parallel_zst_compress<W: io::Write>(
 // ── Decompress ────────────────────────────────────────────────────────────────
 
 pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>) -> Result<()> {
-    let decoder = open_decoder(input)?;
+    let decoder = open_decoder(input, opts.progress)?;
     let archive = tar::Archive::new(decoder);
     filter::unpack_tar_filtered(archive, output, opts)?;
     Ok(())
@@ -124,7 +125,7 @@ pub fn decompress_to_writer<W: std::io::Write>(
     writer: &mut W,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
-    let decoder = open_decoder(input)?;
+    let decoder = open_decoder(input, opts.progress)?;
     let archive = tar::Archive::new(decoder);
     filter::extract_tar_to_writer(archive, writer, opts)
 }
@@ -141,8 +142,8 @@ pub fn decompress_reader_to_writer<R: std::io::Read, W: std::io::Write>(
 
 // ── Test ──────────────────────────────────────────────────────────────────────
 
-pub fn test(input: &Utf8Path, progress: &dyn crate::progress::ProgressReport) -> Result<()> {
-    let decoder = open_decoder(input)?;
+pub fn test(input: &Utf8Path, progress: &dyn ProgressReport) -> Result<()> {
+    let decoder = open_decoder(input, progress)?;
     let archive = tar::Archive::new(decoder);
     filter::verify_tar_entries(archive, progress)
 }
@@ -150,7 +151,7 @@ pub fn test(input: &Utf8Path, progress: &dyn crate::progress::ProgressReport) ->
 // ── List ──────────────────────────────────────────────────────────────────────
 
 pub fn list(input: &Utf8Path) -> Result<Vec<Entry>> {
-    let decoder = open_decoder(input)?;
+    let decoder = open_decoder(input, &NoProgress)?;
     let archive = tar::Archive::new(decoder);
     filter::list_tar_entries(archive)
 }
@@ -165,7 +166,7 @@ pub fn list_from_reader<R: std::io::Read>(reader: R) -> Result<Vec<Entry>> {
 /// Verify entries from an arbitrary reader (e.g. stdin).
 pub fn test_from_reader<R: std::io::Read>(
     reader: R,
-    progress: &dyn crate::progress::ProgressReport,
+    progress: &dyn ProgressReport,
 ) -> Result<()> {
     let decoder = MultiFrameDecoder::new(reader)?;
     let archive = tar::Archive::new(decoder);
@@ -177,7 +178,7 @@ pub fn test_from_reader<R: std::io::Read>(
 pub fn info(input: &Utf8Path) -> Result<ArchiveInfo> {
     let compressed_size = fs_err::metadata(input)?.len();
 
-    let decoder = open_decoder(input)?;
+    let decoder = open_decoder(input, &NoProgress)?;
     let archive = tar::Archive::new(decoder);
     let (entry_count, total_uncompressed) = filter::count_tar_entries(archive)?;
 
@@ -225,8 +226,11 @@ fn resolve_zstd_level(level: Option<u32>) -> Result<CompressionLevel> {
 }
 
 /// Open a `.tar.zst` file and return a multi-frame zstd decoder.
-fn open_decoder(input: &Utf8Path) -> Result<MultiFrameDecoder<BufReader<fs_err::File>>> {
-    let file = fs_err::File::open(input)?;
+fn open_decoder<'a>(
+    input: &Utf8Path,
+    progress: &'a dyn ProgressReport,
+) -> Result<MultiFrameDecoder<BufReader<ArchiveFile<'a>>>> {
+    let file = ArchiveFile::open(input, progress)?;
     let buf = BufReader::new(file);
     MultiFrameDecoder::new(buf).map_err(Into::into)
 }

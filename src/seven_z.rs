@@ -5,6 +5,7 @@ use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
 use sevenz_rust2::{ArchiveEntry, ArchiveReader, EncoderConfiguration, EncoderMethod, Password};
 
 use crate::error::{Error, Result};
+use crate::progress::ArchiveFile;
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 // ── Compress ──────────────────────────────────────────────────────────────────
@@ -218,7 +219,7 @@ pub fn decompress(input: &Utf8Path, output: &Utf8Path, opts: &DecompressOpts<'_>
     if opts.keep_newer {
         return Err(Error::KeepNewerUnsupported("7z".to_owned()));
     }
-    let file = fs_err::File::open(input)?;
+    let file = ArchiveFile::open(input, opts.progress)?;
     let password = opts
         .password
         .as_deref()
@@ -450,7 +451,7 @@ pub fn decompress_to_writer<W: std::io::Write>(
     if opts.strip_components > 0 {
         return Err(Error::StripComponentsUnsupported("7z".to_owned()));
     }
-    let file = fs_err::File::open(input)?;
+    let file = ArchiveFile::open(input, opts.progress)?;
     let password = opts
         .password
         .as_deref()
@@ -491,7 +492,7 @@ pub fn test(
     password: Option<&str>,
     progress: &dyn crate::progress::ProgressReport,
 ) -> Result<()> {
-    let file = fs_err::File::open(input)?;
+    let file = ArchiveFile::open(input, progress)?;
     let pwd = password.map_or_else(Password::empty, Password::from);
     ArchiveReader::new(file, pwd)?.for_each_entries(|entry, reader| {
         progress.set_entry(&entry.name);

@@ -8,6 +8,7 @@ use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::{Error, Result};
 use crate::filter;
+use crate::progress::ArchiveFile;
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 // ── Compress ──────────────────────────────────────────────────────────────────
@@ -335,7 +336,7 @@ pub(crate) const MAX_SYMLINK_TARGET: u64 = 8 * 1024;
 /// branch renames the original away in between, and acting on the stale
 /// answer used to abort the extraction with NotFound.
 fn extract_symlink_entry(
-    entry: &mut zip::read::ZipFile<'_, fs_err::File>,
+    entry: &mut zip::read::ZipFile<'_, ArchiveFile<'_>>,
     output: &Utf8Path,
     dest_path: &Utf8Path,
 ) -> Result<u64> {
@@ -408,7 +409,7 @@ fn extract_groups(
     // outcome — including which entry errors — matches a serial run every
     // time.
     if has_ancestor_conflict(&groups) {
-        let file = fs_err::File::open(input)?;
+        let file = ArchiveFile::open(input, opts.progress)?;
         let mut archive = ZipArchive::new(file)?;
         let mut jobs: Vec<(usize, Utf8PathBuf)> = groups
             .into_iter()
@@ -433,8 +434,8 @@ fn extract_groups(
 
     let password = opts.password.clone();
     groups.into_par_iter().try_for_each_init(
-        || -> Option<ZipArchive<fs_err::File>> {
-            let file = fs_err::File::open(input).ok()?;
+        || -> Option<ZipArchive<ArchiveFile<'_>>> {
+            let file = ArchiveFile::open(input, opts.progress).ok()?;
             // SAFETY: metadata was parsed from the same file.
             Some(unsafe { ZipArchive::unsafe_new_with_metadata(file, shared_metadata.clone()) })
         },
@@ -614,7 +615,7 @@ fn canonicalize_dest(path: &Utf8Path) -> Option<Utf8PathBuf> {
 /// Extract a single entry to the destination [`plan_destinations`] resolved for
 /// it, applying the overwrite policy.
 fn extract_entry(
-    archive: &mut ZipArchive<fs_err::File>,
+    archive: &mut ZipArchive<ArchiveFile<'_>>,
     index: usize,
     dest_path: &Utf8Path,
     output: &Utf8Path,
@@ -679,7 +680,7 @@ pub fn decompress_to_writer<W: std::io::Write>(
     writer: &mut W,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
-    let file = fs_err::File::open(input)?;
+    let file = ArchiveFile::open(input, opts.progress)?;
     let mut archive = ZipArchive::new(file)?;
 
     for i in 0..archive.len() {
@@ -731,8 +732,8 @@ pub fn test(
 
     let password = password.map(str::to_owned);
     (0..len).into_par_iter().try_for_each_init(
-        || -> Option<ZipArchive<fs_err::File>> {
-            let file = fs_err::File::open(input).ok()?;
+        || -> Option<ZipArchive<ArchiveFile<'_>>> {
+            let file = ArchiveFile::open(input, progress).ok()?;
             // SAFETY: metadata was parsed from the same file.
             Some(unsafe { ZipArchive::unsafe_new_with_metadata(file, shared_metadata.clone()) })
         },
@@ -826,11 +827,11 @@ pub fn info(input: &Utf8Path) -> Result<ArchiveInfo> {
 ///
 /// If no password is supplied but the entry IS encrypted, returns
 /// `Error::PasswordRequired` rather than a cryptic `UnsupportedArchive` error.
-fn open_zip_entry<'a>(
-    archive: &'a mut ZipArchive<fs_err::File>,
+fn open_zip_entry<'a, R: io::Read + io::Seek>(
+    archive: &'a mut ZipArchive<R>,
     index: usize,
     password: Option<&str>,
-) -> Result<zip::read::ZipFile<'a, fs_err::File>> {
+) -> Result<zip::read::ZipFile<'a, R>> {
     if let Some(pwd) = password {
         Ok(archive.by_index_decrypt(index, pwd.as_bytes())?)
     } else {
