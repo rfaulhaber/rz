@@ -71,8 +71,8 @@ pub struct CompressOpts<'a> {
     pub newer_than: Option<i64>,
     /// Include only entries with mtime strictly less than this (unix seconds).
     pub older_than: Option<i64>,
-    /// When `true`, top-level inputs that fail to stat are warned about and
-    /// skipped instead of aborting the whole archive.  An empty result still
+    /// When `true`, files and directories that cannot be read are warned about
+    /// and skipped instead of aborting the whole archive.  An empty result still
     /// errors out — we never produce an empty archive.
     pub ignore_failed_read: bool,
     /// Password for encrypting the archive (zip and 7z only).

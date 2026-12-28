@@ -7,6 +7,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
 use crate::error::{Error, Result};
+use crate::output::FileId;
 use crate::progress::ProgressReport;
 use crate::{CompressOpts, DecompressOpts};
 
@@ -303,6 +304,9 @@ pub struct WalkEntry {
 /// Walk a directory tree and call `visit` for each entry, applying exclude
 /// filters and honouring `follow_symlinks`.
 ///
+/// A followed link to a directory that contains it is skipped with a warning,
+/// and so is everything unreadable when `opts.ignore_failed_read` is set.
+///
 /// When `opts.exclude_vcs_ignores` is set the walk respects `.gitignore`
 /// rules via the `ignore` crate.  Entries are yielded in sorted order for
 /// deterministic archive output.
@@ -325,7 +329,7 @@ where
         visit(entry)
     };
     if opts.exclude_vcs_ignores {
-        walk_dir_vcs(dir, prefix, &opts.excludes, opts.follow_symlinks, visit)
+        walk_dir_vcs(dir, prefix, opts, visit)
     } else {
         // Yield the root directory entry, then recurse.
         visit(WalkEntry {
@@ -333,7 +337,7 @@ where
             fs_path: dir.to_owned(),
             is_dir: true,
         })?;
-        walk_dir_simple(dir, prefix, &opts.excludes, opts.follow_symlinks, visit)
+        walk_dir_simple(dir, prefix, opts, &mut Vec::new(), visit)
     }
 }
 
@@ -348,20 +352,55 @@ fn is_skipped_file(path: &Utf8Path, opts: &CompressOpts<'_>) -> bool {
     if is_link && !opts.follow_symlinks {
         return false;
     }
-    crate::output::FileId::of_path(path).is_some_and(|id| opts.skip_files.contains(&id))
+    FileId::of_path(path).is_some_and(|id| opts.skip_files.contains(&id))
+}
+
+/// Returns `false`, after a warning, when `path` cannot be read and
+/// `opts.ignore_failed_read` says to go on without it.
+fn is_usable(path: &Utf8Path, opts: &CompressOpts<'_>) -> bool {
+    if !opts.ignore_failed_read {
+        return true;
+    }
+    match try_reading(path, opts.follow_symlinks) {
+        Ok(()) => true,
+        Err(e) => {
+            warn_unreadable(path, &e);
+            false
+        }
+    }
+}
+
+fn warn_unreadable(path: &Utf8Path, error: &std::io::Error) {
+    let path = crate::progress::escape_entry_name(path.as_str());
+    warn(&format!("cannot read `{path}`: {error}"));
+}
+
+fn warn_cycle(link: &str) {
+    let link = crate::progress::escape_entry_name(link);
+    warn(&format!(
+        "skipping `{link}`: it leads to a directory that contains it"
+    ));
 }
 
 /// Standard directory walk (no VCS-ignore awareness).
+///
+/// `parents` are the directories above `dir` in this walk, which only matter
+/// when links are followed.
 fn walk_dir_simple<F>(
     dir: &Utf8Path,
     prefix: &str,
-    excludes: &GlobSet,
-    follow_symlinks: bool,
+    opts: &CompressOpts<'_>,
+    parents: &mut Vec<FileId>,
     visit: &mut F,
 ) -> Result<()>
 where
     F: FnMut(WalkEntry) -> Result<()>,
 {
+    let depth = parents.len();
+    if opts.follow_symlinks {
+        parents.extend(FileId::of_path(dir));
+    }
+
     let mut entries: Vec<_> = fs_err::read_dir(dir)?.collect::<std::result::Result<Vec<_>, _>>()?;
     // `DirEntry::file_name()` returns an owned `OsString`.  Plain `sort_by_key`
     // would recompute (and reallocate) the key on every comparison — ~N log N
@@ -376,7 +415,7 @@ where
             .ok_or_else(|| Error::InvalidUtf8Path(entry_path.display().to_string()))?;
         let archive_name = format!("{prefix}/{file_name}");
 
-        if matches(excludes, &archive_name) {
+        if matches(&opts.excludes, &archive_name) {
             continue;
         }
 
@@ -385,11 +424,22 @@ where
             .ok_or_else(|| Error::InvalidUtf8Path(entry_path.display().to_string()))?;
         let utf8_path = Utf8Path::new(entry_str);
 
-        let is_dir = if follow_symlinks {
+        if !is_usable(utf8_path, opts) {
+            continue;
+        }
+
+        let is_dir = if opts.follow_symlinks {
             fs_err::metadata(utf8_path)?.is_dir()
         } else {
             entry.file_type()?.is_dir()
         };
+        if is_dir
+            && opts.follow_symlinks
+            && FileId::of_path(utf8_path).is_some_and(|id| parents.contains(&id))
+        {
+            warn_cycle(utf8_path.as_str());
+            continue;
+        }
 
         visit(WalkEntry {
             archive_name: archive_name.clone(),
@@ -398,9 +448,10 @@ where
         })?;
 
         if is_dir {
-            walk_dir_simple(utf8_path, &archive_name, excludes, follow_symlinks, visit)?;
+            walk_dir_simple(utf8_path, &archive_name, opts, parents, visit)?;
         }
     }
+    parents.truncate(depth);
     Ok(())
 }
 
@@ -408,15 +459,32 @@ where
 fn walk_dir_vcs<F>(
     dir: &Utf8Path,
     prefix: &str,
-    excludes: &GlobSet,
-    follow_symlinks: bool,
+    opts: &CompressOpts<'_>,
     visit: &mut F,
 ) -> Result<()>
 where
     F: FnMut(WalkEntry) -> Result<()>,
 {
-    for result in vcs_walker(dir, follow_symlinks) {
-        let entry = result.map_err(|e| std::io::Error::other(e.to_string()))?;
+    // Set after an unreadable directory, which the walker goes on to report
+    // itself.
+    let mut reported = false;
+    for result in vcs_walker(dir, opts.follow_symlinks) {
+        let already_reported = std::mem::take(&mut reported);
+        let entry = match result {
+            Ok(entry) => entry,
+            Err(e) => {
+                let message = e.to_string();
+                if let Some(link) = cycle_link(&e) {
+                    warn_cycle(&link);
+                } else if !opts.ignore_failed_read {
+                    return Err(std::io::Error::other(message).into());
+                } else if !already_reported {
+                    let message = crate::progress::escape_entry_name(&message);
+                    warn(&format!("cannot read {message}"));
+                }
+                continue;
+            }
+        };
         let fs_path = entry.path();
 
         let relative = fs_path
@@ -438,7 +506,7 @@ where
             .ok_or_else(|| Error::InvalidUtf8Path(relative.display().to_string()))?;
         let archive_name = format!("{prefix}/{rel_str}");
 
-        if matches(excludes, &archive_name) {
+        if matches(&opts.excludes, &archive_name) {
             continue;
         }
 
@@ -446,6 +514,10 @@ where
         let utf8_str = fs_path
             .to_str()
             .ok_or_else(|| Error::InvalidUtf8Path(fs_path.display().to_string()))?;
+        if !is_usable(Utf8Path::new(utf8_str), opts) {
+            reported = is_dir;
+            continue;
+        }
 
         visit(WalkEntry {
             archive_name,
@@ -454,6 +526,18 @@ where
         })?;
     }
     Ok(())
+}
+
+/// The link that a walk error reports as leading to a directory that contains
+/// it.
+fn cycle_link(error: &ignore::Error) -> Option<String> {
+    match error {
+        ignore::Error::Loop { child, .. } => Some(child.to_string_lossy().into_owned()),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithPath { err, .. } => {
+            cycle_link(err)
+        }
+        _ => None,
+    }
 }
 
 // ── Path safety ────────────────────────────────────────────────────────────
@@ -632,6 +716,20 @@ fn stat_input_raw(path: &Utf8Path, follow_symlinks: bool) -> std::io::Result<std
     }
 }
 
+/// Find out whether a file or directory can be read, without reading it.
+///
+/// Anything else is only looked up: opening a FIFO could block forever.
+#[allow(clippy::disallowed_methods)] // see `stat_input_raw`
+fn try_reading(path: &Utf8Path, follow_symlinks: bool) -> std::io::Result<()> {
+    let meta = stat_input_raw(path, follow_symlinks)?;
+    if meta.is_file() {
+        std::fs::File::open(path)?;
+    } else if meta.is_dir() {
+        std::fs::read_dir(path)?;
+    }
+    Ok(())
+}
+
 // ── Input validation ────────────────────────────────────────────────────────
 
 /// Pre-validate top-level compress inputs *before* the output file is
@@ -641,10 +739,10 @@ fn stat_input_raw(path: &Utf8Path, follow_symlinks: bool) -> std::io::Result<std
 /// Behaviour:
 /// - Inputs whose `file_name()` matches an exclude pattern are silently
 ///   dropped.
-/// - Inputs that fail to stat are either:
-///   - reported as [`Error::CannotReadInput`] (default), aborting the whole
-///     operation before the output file is touched, or
-///   - warned to stderr and skipped (when `opts.ignore_failed_read` is set).
+/// - Inputs that fail to stat are reported as [`Error::CannotReadInput`],
+///   aborting the whole operation before the output file is touched.  When
+///   `opts.ignore_failed_read` is set, these and inputs that cannot be opened
+///   are warned about and skipped instead.
 /// - Inputs that are the output archive itself are warned about and skipped,
 ///   so that `rz compress * -o out.tar` can be repeated.
 /// - An input given twice is kept once.  Different inputs that would be stored
@@ -653,15 +751,13 @@ fn stat_input_raw(path: &Utf8Path, follow_symlinks: bool) -> std::io::Result<std
 /// - If no inputs survive validation, returns [`Error::NoReadableInputs`]
 ///   so we never write an empty archive.
 ///
-/// Inner directory walks are not validated here — only the user-supplied
-/// top-level paths.  Per-entry failures during recursion still propagate
-/// as before.
+/// Only the user-supplied top-level paths are validated here; [`walk_dir`]
+/// deals with what is inside directories.
 pub fn validate_inputs(
     inputs: &[Utf8PathBuf],
     opts: &CompressOpts<'_>,
 ) -> Result<Vec<Utf8PathBuf>> {
     use std::collections::hash_map::Entry;
-    use std::io::Write;
 
     let mut valid = Vec::with_capacity(inputs.len());
     let mut names = std::collections::HashMap::new();
@@ -670,16 +766,19 @@ pub fn validate_inputs(
         if matches(&opts.excludes, name) {
             continue;
         }
-        match stat_input_raw(input, opts.follow_symlinks) {
-            Ok(_) if is_skipped_file(input, opts) => {
-                let mut stderr = std::io::stderr().lock();
-                let _ = writeln!(
-                    stderr,
-                    "rz: warning: skipping `{}`: it is the archive being written",
+        let checked = if opts.ignore_failed_read {
+            try_reading(input, opts.follow_symlinks)
+        } else {
+            stat_input_raw(input, opts.follow_symlinks).map(drop)
+        };
+        match checked {
+            Ok(()) if is_skipped_file(input, opts) => {
+                warn(&format!(
+                    "skipping `{}`: it is the archive being written",
                     crate::progress::escape_entry_name(input.as_str()),
-                );
+                ));
             }
-            Ok(_) => {
+            Ok(()) => {
                 // Collecting the components makes `.` and `./` equal.
                 let name: Utf8PathBuf = Utf8Path::new(&input_base_name(input)?)
                     .components()
@@ -700,10 +799,7 @@ pub fn validate_inputs(
                     }
                 }
             }
-            Err(source) if opts.ignore_failed_read => {
-                let mut stderr = std::io::stderr().lock();
-                let _ = writeln!(stderr, "rz: warning: cannot read `{input}`: {source}");
-            }
+            Err(source) if opts.ignore_failed_read => warn_unreadable(input, &source),
             Err(source) => {
                 return Err(Error::CannotReadInput {
                     path: input.clone(),

@@ -308,7 +308,7 @@ streams in both directions; bzip2 is unavailable.
 - **7z format**: Does not support `--strip-components`.
 - **Stdin/stdout streaming**: Only tar-based formats support `-` for
   stdin/stdout. ZIP and 7z require seekable I/O and will error.
-- **Symlinks**: Symlinks are stored as links by default; pass `-H` / `--follow-symlinks` to archive the target's content instead. On Unix, extraction recreates them, but rejects any link whose target is absolute or outside the output directory. On other platforms, links in zip and 7z archives are extracted as text files containing the target path.
+- **Symlinks**: Symlinks are stored as links by default; pass `-H` / `--follow-symlinks` to archive the target's content instead. A link that leads back to a directory containing it is then skipped with a warning. On Unix, extraction recreates them, but rejects any link whose target is absolute or outside the output directory. On other platforms, links in zip and 7z archives are extracted as text files containing the target path.
 
 ## License
 
