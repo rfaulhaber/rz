@@ -13,9 +13,11 @@ pub mod format;
 mod member_reader;
 pub mod modify;
 pub mod output;
+mod parallel;
 pub mod progress;
 pub mod seven_z;
 pub mod tar;
+mod tar_encoder;
 pub mod tar_raw;
 #[cfg(feature = "bzip2")]
 pub mod tar_bz2;

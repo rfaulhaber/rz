@@ -57,6 +57,10 @@ the whole archive. A terminal/empty stdin yields `Error::NoInput` instead of han
 - `src/output.rs` — `create_archive()` / `OutputFile`: every archive written to a path goes to a
   temporary file beside it and is renamed into place, keeping the old file's mode; `FileId` keeps
   the walk from archiving its own output
+- `src/tar_encoder.rs` — `TarEncoder` trait, which the `encoder()` function of each compressed tar module returns and both
+  creating and rewriting archives use; `BlockWriter`, which compresses blocks in parallel (gzip and zstd)
+- `src/parallel.rs` — `OrderedJobs`: runs jobs on the rayon pool with a limit on what is in memory, and returns the
+  results in order. Archives must not depend on the number of threads
 - `src/member_reader.rs` — `GzReader` / `BzReader`: multi-member gzip and bzip2 decoding
 - `src/progress.rs` — `ProgressReport` trait, `BarProgress`, `NoProgress`, `VerboseReport` decorator,
   `ArchiveFile` (reports how much of an archive has been read; open archives with it to extract or test)

@@ -304,7 +304,6 @@ streams in both directions; bzip2 is unavailable.
 ## Known limitations
 
 - **tar.zst compression level**: The `ruzstd` encoder has a single compression level (`Fastest`, roughly zstd level 1), which is used when `--level` is omitted. `--level 0` stores the data uncompressed, and any other level is an error.
-- **tar.gz and tar.zst memory usage**: The entire tar archive is held in memory before it is compressed. For large archives this can use significant RAM.
 - **7z format**: Does not support `--strip-components`.
 - **Stdin/stdout streaming**: Only tar-based formats support `-` for
   stdin/stdout. ZIP and 7z require seekable I/O and will error.

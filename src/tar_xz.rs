@@ -1,4 +1,4 @@
-use std::io::{BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter, Write};
 
 use camino::{Utf8Path, Utf8PathBuf};
 
@@ -6,6 +6,7 @@ use crate::error::Result;
 use crate::filter;
 use crate::output::create_archive;
 use crate::progress::ArchiveFile;
+use crate::tar_encoder::{self, TarEncoder};
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 /// Validate the requested xz preset.
@@ -15,7 +16,7 @@ use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 /// silently clamps instead.  Both are wrong answers to a bad flag, so reject
 /// anything above 9 up front on either backend — matching `xz(1)`, whose
 /// presets end at -9.
-pub(crate) fn validate_level(level: u32) -> Result<u32> {
+fn validate_level(level: u32) -> Result<u32> {
     if level > 9 {
         return Err(std::io::Error::other(format!(
             "xz compression level must be 0..=9 (got {level})"
@@ -47,20 +48,35 @@ fn write_archive<W: std::io::Write>(
     writer: W,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
-    let level = validate_level(opts.level.unwrap_or(6))?;
-    let buf = BufWriter::new(writer);
-    #[cfg(feature = "xz2")]
-    let encoder = xz2::write::XzEncoder::new(buf, level);
-    #[cfg(not(feature = "xz2"))]
-    let encoder = lzma_rust2::XzWriter::new(buf, lzma_rust2::XzOptions::with_preset(level))?;
-    let mut builder = tar::Builder::new(encoder);
-    builder.follow_symlinks(opts.follow_symlinks);
-    filter::append_inputs(&mut builder, inputs, opts)?;
+    let encoder = encoder(BufWriter::new(writer), opts.level)?;
+    tar_encoder::write_archive(inputs, encoder, opts)
+}
 
-    let buf = builder.into_inner()?.finish()?;
-    let mut writer = buf.into_inner().map_err(std::io::Error::from)?;
-    writer.flush()?;
-    Ok(())
+/// Compress the data written to it into `writer`, at level 6 by default.
+pub(crate) fn encoder<'a, W: Write + 'a>(
+    writer: W,
+    level: Option<u32>,
+) -> Result<Box<dyn TarEncoder<W> + 'a>> {
+    let level = validate_level(level.unwrap_or(6))?;
+    #[cfg(feature = "xz2")]
+    let encoder = xz2::write::XzEncoder::new(writer, level);
+    #[cfg(not(feature = "xz2"))]
+    let encoder = lzma_rust2::XzWriter::new(writer, lzma_rust2::XzOptions::with_preset(level))?;
+    Ok(Box::new(encoder))
+}
+
+#[cfg(feature = "xz2")]
+impl<W: Write> TarEncoder<W> for xz2::write::XzEncoder<W> {
+    fn finish(self: Box<Self>) -> io::Result<W> {
+        (*self).finish()
+    }
+}
+
+#[cfg(not(feature = "xz2"))]
+impl<W: Write> TarEncoder<W> for lzma_rust2::XzWriter<W> {
+    fn finish(self: Box<Self>) -> io::Result<W> {
+        (*self).finish()
+    }
 }
 
 // ── Decompress ────────────────────────────────────────────────────────────────

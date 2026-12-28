@@ -1,31 +1,21 @@
-use std::io::{self, BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Write};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use rayon::iter::ParallelIterator;
-use rayon::slice::ParallelSlice;
 
 use crate::error::Result;
 use crate::filter;
 use crate::member_reader::GzReader;
 use crate::output::create_archive;
 use crate::progress::ArchiveFile;
+use crate::tar_encoder::{self, BlockWriter, TarEncoder};
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
-
-/// Block size for parallel gzip compression (1 MiB).
-///
-/// **Memory note:** the parallel compress path buffers the entire uncompressed
-/// tar archive in RAM before splitting it into blocks.  For very large inputs
-/// (multi-GB), peak memory usage will be at least the uncompressed archive size.
-/// This is a deliberate trade-off: parallel block compression yields significant
-/// throughput gains at the cost of higher memory use.
-const PARALLEL_BLOCK_SIZE: usize = 1024 * 1024;
 
 /// flate2's `Compression::new` asserts `level <= 9` — a bare `--level 10`
 /// must come back as an error, not a panic and a stub archive.  Level 0 is
 /// valid gzip (store).
-pub(crate) fn validate_level(level: u32) -> Result<u32> {
+fn validate_level(level: u32) -> Result<u32> {
     if level > 9 {
         return Err(std::io::Error::other(format!(
             "gzip compression level must be 0..=9 (got {level})"
@@ -57,53 +47,21 @@ fn write_archive<W: std::io::Write>(
     writer: W,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
-    let level = validate_level(opts.level.unwrap_or(6))?;
-
-    // Buffer the tar archive in memory, then compress it in parallel blocks.
-    let mut builder = tar::Builder::new(Vec::new());
-    builder.follow_symlinks(opts.follow_symlinks);
-    filter::append_inputs(&mut builder, inputs, opts)?;
-    let tar_data = builder.into_inner()?;
-
-    let mut buf = BufWriter::new(writer);
-    parallel_gz_compress(&tar_data, &mut buf, level)?;
-    let mut writer = buf.into_inner().map_err(io::Error::from)?;
-    writer.flush()?;
-    Ok(())
+    let encoder = encoder(BufWriter::new(writer), opts.level)?;
+    tar_encoder::write_archive(inputs, encoder, opts)
 }
 
-/// Compress data in parallel gzip blocks.
-///
-/// Splits input into independently-compressed blocks and concatenates the
-/// results. Concatenated gzip streams are valid per RFC 1952 — decompressors
-/// transparently join them.
-///
-/// For inputs at or below a single block, takes the single-threaded path to
-/// avoid rayon dispatch overhead (work-stealing thread-pool + intermediate
-/// `Vec<Vec<u8>>`) that only pays off when there are multiple blocks in
-/// flight.
-fn parallel_gz_compress<W: io::Write>(data: &[u8], writer: &mut W, level: u32) -> io::Result<()> {
-    if data.len() <= PARALLEL_BLOCK_SIZE {
-        let mut enc = GzEncoder::new(writer, Compression::new(level));
-        io::Write::write_all(&mut enc, data)?;
-        enc.finish()?;
-        return Ok(());
-    }
-
-    let compressed: Vec<Vec<u8>> = data
-        .par_chunks(PARALLEL_BLOCK_SIZE)
-        .map(|chunk| {
-            let buf = Vec::with_capacity(chunk.len());
-            let mut enc = GzEncoder::new(buf, Compression::new(level));
-            io::Write::write_all(&mut enc, chunk)?;
-            enc.finish()
-        })
-        .collect::<io::Result<Vec<_>>>()?;
-
-    for block in &compressed {
-        writer.write_all(block)?;
-    }
-    Ok(())
+/// Compress the data written to it into `writer`, at level 6 by default.
+pub(crate) fn encoder<'a, W: Write + 'a>(
+    writer: W,
+    level: Option<u32>,
+) -> Result<Box<dyn TarEncoder<W> + 'a>> {
+    let level = Compression::new(validate_level(level.unwrap_or(6))?);
+    Ok(Box::new(BlockWriter::new(writer, move |block| {
+        let mut member = GzEncoder::new(Vec::with_capacity(block.len()), level);
+        member.write_all(block)?;
+        member.finish()
+    })))
 }
 
 // ── Decompress ────────────────────────────────────────────────────────────────
