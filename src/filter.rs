@@ -550,19 +550,23 @@ fn cycle_link(error: &ignore::Error) -> Option<String> {
 /// Validate that an archive entry path does not escape the output directory.
 ///
 /// Rejects paths containing `..` components to prevent "zip-slip" style
-/// path-traversal attacks (CVE-2018-1002200).  The check is purely lexical —
-/// it does not touch the filesystem — so it works before any directories are
-/// created.
+/// path-traversal attacks (CVE-2018-1002200), and paths that start at a root or
+/// name a drive, because joining those with the output directory drops it.  The
+/// check is purely lexical — it does not touch the filesystem — so it works
+/// before any directories are created.
 pub fn safe_entry_path(name: &str) -> Result<()> {
-    // Check for ".." components that could escape the output directory.
+    use camino::Utf8Component::{CurDir, Normal, Prefix};
+
     for component in Utf8Path::new(name).components() {
-        if matches!(component, camino::Utf8Component::ParentDir) {
+        let is_safe = match component {
+            CurDir => true,
+            // Windows sees no drive in `./C:/x`, until the `.` is dropped.
+            Normal(part) => !matches!(Utf8Path::new(part).components().next(), Some(Prefix(_))),
+            _ => false,
+        };
+        if !is_safe {
             return Err(Error::PathTraversal(name.to_owned()));
         }
-    }
-    // Also reject absolute paths.
-    if Utf8Path::new(name).is_absolute() {
-        return Err(Error::PathTraversal(name.to_owned()));
     }
     Ok(())
 }
@@ -1579,10 +1583,7 @@ fn unpack_tar_entries<R: std::io::Read>(
         let entry_type = entry.header().entry_type();
         if entry_type == tar::EntryType::Link
             && let Some(target) = entry.link_name()?
-            && (target.is_absolute()
-                || target
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir)))
+            && safe_entry_path(&target.to_string_lossy()).is_err()
         {
             return Err(Error::PathTraversal(format!(
                 "{orig_path} -> {}",

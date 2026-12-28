@@ -589,13 +589,12 @@ pub fn parse_rename(s: &str) -> std::result::Result<(String, String), String> {
 /// Validate that a prefix does not escape the extraction root.
 /// Called at CLI parse time so the error appears before any I/O.
 pub fn parse_prefix(s: &str) -> std::result::Result<Utf8PathBuf, String> {
-    // Reuse the same safety check as safe_entry_path (no `..`, no absolute).
     for component in Utf8Path::new(s).components() {
         if matches!(component, camino::Utf8Component::ParentDir) {
             return Err(format!("--prefix `{s}` contains `..` components"));
         }
     }
-    if Utf8Path::new(s).is_absolute() {
+    if crate::filter::safe_entry_path(s).is_err() {
         return Err(format!("--prefix `{s}` must be a relative path"));
     }
     Ok(Utf8PathBuf::from(s))
