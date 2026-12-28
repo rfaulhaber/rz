@@ -698,7 +698,7 @@ fn canonicalize_dest(path: &Utf8Path) -> Option<Utf8PathBuf> {
     if out.as_str().is_empty() {
         None
     } else {
-        Some(out)
+        Some(filter::with_forward_slashes(&out))
     }
 }
 

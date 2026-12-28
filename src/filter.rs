@@ -200,7 +200,7 @@ pub fn apply_path_rewrites(
         Utf8PathBuf::from(s)
     };
     safe_entry_path(combined.as_str())?;
-    Ok(combined)
+    Ok(with_forward_slashes(&combined))
 }
 
 /// Map an archive-relative path through the full rewrite chain an extracted
@@ -251,7 +251,7 @@ fn normalize_rel_path(p: &Utf8Path) -> Utf8PathBuf {
     if normalized.as_str().is_empty() {
         Utf8PathBuf::from(".")
     } else {
-        normalized
+        with_forward_slashes(&normalized)
     }
 }
 
@@ -509,7 +509,7 @@ where
         let rel_str = relative
             .to_str()
             .ok_or_else(|| Error::InvalidUtf8Path(relative.display().to_string()))?;
-        let archive_name = format!("{prefix}/{rel_str}");
+        let archive_name = format!("{prefix}/{}", with_forward_slashes(Utf8Path::new(rel_str)));
 
         if matches(&opts.excludes, &archive_name) {
             continue;
@@ -569,6 +569,17 @@ pub fn safe_entry_path(name: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Spell `path` the way archives do, with `/` between components.
+pub fn with_forward_slashes(path: &Utf8Path) -> Utf8PathBuf {
+    if std::path::MAIN_SEPARATOR == '/' {
+        path.to_owned()
+    } else {
+        path.as_str()
+            .replace(std::path::MAIN_SEPARATOR, "/")
+            .into()
+    }
 }
 
 /// Check, from the names alone, that the symlink `link` stays inside the output
@@ -676,8 +687,11 @@ pub fn input_base_name(input: &Utf8Path) -> Result<String> {
     if let Some(name) = input.file_name() {
         return Ok(name.to_owned());
     }
-    if !input.as_str().split('/').any(|c| c == "..") {
-        return Ok(input.as_str().to_owned());
+    if !input
+        .components()
+        .any(|c| matches!(c, camino::Utf8Component::ParentDir))
+    {
+        return Ok(with_forward_slashes(input).into_string());
     }
     let canonical = input.canonicalize_utf8()?;
     match canonical.file_name() {
