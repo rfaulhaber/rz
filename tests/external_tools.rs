@@ -43,6 +43,8 @@ fn rz(dir: &Utf8Path) -> Command {
 fn command(program: &str, dir: &Utf8Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.current_dir(dir).stdin(Stdio::null());
+    // Without this, `tar` on macOS stores extended attributes as extra files.
+    cmd.env("COPYFILE_DISABLE", "1");
     cmd
 }
 

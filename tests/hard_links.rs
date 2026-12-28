@@ -11,6 +11,8 @@
 //! These shell out to the compiled binary so the process working directory can
 //! be set without racing the other tests in this process.
 
+#![cfg(unix)]
+
 mod helpers;
 
 use std::process::Command;
@@ -48,7 +50,6 @@ fn build_hard_link_tar(archive: &Utf8Path) -> TestResult {
     Ok(())
 }
 
-#[cfg(unix)]
 fn inode(path: &Utf8Path) -> Result<u64, Box<dyn std::error::Error>> {
     use std::os::unix::fs::MetadataExt;
     Ok(fs_err::metadata(path)?.ino())
@@ -56,7 +57,6 @@ fn inode(path: &Utf8Path) -> Result<u64, Box<dyn std::error::Error>> {
 
 /// The extracted link must point at the archive's own copy, never at the
 /// identically-named file sitting in the working directory.
-#[cfg(unix)]
 #[test]
 fn hard_link_target_resolves_inside_the_output_directory() -> TestResult {
     let (_guard, tmp) = temp_utf8_dir()?;
@@ -99,7 +99,6 @@ fn hard_link_target_resolves_inside_the_output_directory() -> TestResult {
 
 /// `--strip-components` has to rewrite the link target too, or the link points
 /// at a path that no longer exists after stripping.
-#[cfg(unix)]
 #[test]
 fn hard_link_target_follows_strip_components() -> TestResult {
     let (_guard, tmp) = temp_utf8_dir()?;
@@ -148,7 +147,6 @@ fn hard_link_target_follows_strip_components() -> TestResult {
 }
 
 /// Append a file (`Ok`) or a hard link to another entry (`Err`).
-#[cfg(unix)]
 fn build_tar(archive: &Utf8Path, entries: &[(&str, Result<&str, &str>)]) -> TestResult {
     let mut builder = tar::Builder::new(fs_err::File::create(archive)?);
     for (name, content) in entries {
@@ -172,7 +170,6 @@ fn build_tar(archive: &Utf8Path, entries: &[(&str, Result<&str, &str>)]) -> Test
 }
 
 /// Flattening can give a link the name of the file it links to.
-#[cfg(unix)]
 #[test]
 fn a_link_flattened_onto_its_target_keeps_the_file() -> TestResult {
     let (_guard, tmp) = temp_utf8_dir()?;
@@ -197,7 +194,6 @@ fn a_link_flattened_onto_its_target_keeps_the_file() -> TestResult {
 
 /// Without its target the link has nothing to stand for, and a file that was
 /// there before the extraction must not be passed off as its content.
-#[cfg(unix)]
 #[test]
 fn a_flattened_link_without_its_target_is_an_error() -> TestResult {
     let (_guard, tmp) = temp_utf8_dir()?;

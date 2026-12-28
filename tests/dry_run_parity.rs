@@ -52,7 +52,8 @@ fn paths_under(root: &Utf8PathBuf) -> Result<BTreeSet<String>, Box<dyn std::erro
             let rel = p
                 .strip_prefix(root)
                 .map_err(|e| e.to_string())?
-                .to_string();
+                .as_str()
+                .replace(std::path::MAIN_SEPARATOR, "/");
             acc.insert(rel);
             if entry.file_type()?.is_dir() {
                 walk(root, &p, acc)?;

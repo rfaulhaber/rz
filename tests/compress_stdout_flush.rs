@@ -8,6 +8,8 @@
 //! `BufWriter`'s `Drop` impl), the process reports success despite delivering
 //! nothing.
 
+#![cfg(target_os = "linux")]
+
 mod helpers;
 
 use std::process::{Command, Stdio};
@@ -26,7 +28,6 @@ fn rz_bin() -> &'static str {
 /// to reliably stay inside internal buffers — a bigger or differently-shaped
 /// payload can trigger an incidental early write that masks the bug,
 /// independent of whether the fix is present.
-#[cfg(target_os = "linux")]
 fn assert_compress_to_full_device_fails(fmt: &str) -> TestResult {
     let (_guard, tmp) = temp_utf8_dir()?;
     let tree = tmp.join("tree");
@@ -55,31 +56,27 @@ fn assert_compress_to_full_device_fails(fmt: &str) -> TestResult {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn compress_tar_to_full_device_fails() -> TestResult {
     assert_compress_to_full_device_fails("tar")
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn compress_tar_gz_to_full_device_fails() -> TestResult {
     assert_compress_to_full_device_fails("tar-gz")
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn compress_tar_zst_to_full_device_fails() -> TestResult {
     assert_compress_to_full_device_fails("tar-zst")
 }
 
 #[test]
-#[cfg(target_os = "linux")]
 fn compress_tar_xz_to_full_device_fails() -> TestResult {
     assert_compress_to_full_device_fails("tar-xz")
 }
 
 #[test]
-#[cfg(all(target_os = "linux", feature = "bzip2"))]
+#[cfg(feature = "bzip2")]
 fn compress_tar_bz2_to_full_device_fails() -> TestResult {
     assert_compress_to_full_device_fails("tar-bz2")
 }

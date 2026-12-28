@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 mod helpers;
 
 use std::os::unix::fs::symlink;
