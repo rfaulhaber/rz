@@ -304,8 +304,8 @@ Without these features, xz uses the pure-Rust `lzma-rust2` crate, zstd uses the 
 ## Known limitations
 
 - **tar.zst compression level**: Without the `zstd` feature there is a single compression level, roughly zstd level 1, which is used when `--level` is omitted. `--level 0` stores the data uncompressed, and any other level is an error.
-- **Memory used by tar.xz**: Each thread needs about 140 MB at the default level and more at higher ones. `rz` uses fewer threads when they would need more than 2 GiB together, and `--threads N` lowers the number further.
-- **7z format**: Does not support `--strip-components`.
+- **Memory used by tar.xz and 7z**: Each thread needs about 140 MB at the default level and more at higher ones. `rz` uses fewer threads when they would need more than 2 GiB together, and `--threads N` lowers the number further.
+- **7z format**: Does not support `--strip-components`. Files are compressed together in blocks of 24 MB at the default level, so extracting a single file means decompressing the block up to that file.
 - **Stdin/stdout streaming**: Only tar-based formats support `-` for
   stdin/stdout. ZIP and 7z require seekable I/O and will error.
 - **Symlinks**: Symlinks are stored as links by default; pass `-H` / `--follow-symlinks` to archive the target's content instead. A link that leads back to a directory containing it is then skipped with a warning. On Unix, extraction recreates them, but rejects any link whose target is absolute or outside the output directory. On other platforms, links in zip and 7z archives are extracted as text files containing the target path.

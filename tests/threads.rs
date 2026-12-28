@@ -81,3 +81,8 @@ fn tar_xz() -> TestResult {
 fn zip() -> TestResult {
     assert_independent_of_threads("zip")
 }
+
+#[test]
+fn seven_z() -> TestResult {
+    assert_independent_of_threads("7z")
+}

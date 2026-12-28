@@ -60,10 +60,11 @@ fn large_input() -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
     Ok(dir)
 }
 
-fn assert_compress_is_bounded(ext: &str) -> TestResult {
+fn assert_compress_is_bounded(ext: &str, args: &[&str]) -> TestResult {
     let dir = large_input()?;
     let root = Utf8Path::from_path(dir.path()).ok_or("temp dir is not UTF-8")?;
-    let peak = peak_memory(root, &["compress", "large", "-o", &format!("a.{ext}")])?;
+    let archive = format!("a.{ext}");
+    let peak = peak_memory(root, &[&["compress", "large", "-o", &archive], args].concat())?;
     assert!(peak < PEAK_LIMIT, "{ext}: peak of {peak} bytes");
     Ok(())
 }
@@ -80,17 +81,28 @@ fn assert_append_is_bounded(ext: &str) -> TestResult {
 
 #[test]
 fn compress_tar_gz() -> TestResult {
-    assert_compress_is_bounded("tar.gz")
+    assert_compress_is_bounded("tar.gz", &[])
 }
 
 #[test]
 fn compress_tar_zst() -> TestResult {
-    assert_compress_is_bounded("tar.zst")
+    assert_compress_is_bounded("tar.zst", &[])
 }
 
 #[test]
 fn compress_zip() -> TestResult {
-    assert_compress_is_bounded("zip")
+    assert_compress_is_bounded("zip", &[])
+}
+
+/// The default level needs more than the limit for its match finder alone.
+#[test]
+fn compress_tar_xz() -> TestResult {
+    assert_compress_is_bounded("tar.xz", &["--level", "1"])
+}
+
+#[test]
+fn compress_seven_z() -> TestResult {
+    assert_compress_is_bounded("7z", &["--level", "1"])
 }
 
 #[test]
