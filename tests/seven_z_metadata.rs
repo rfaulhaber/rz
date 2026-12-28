@@ -179,3 +179,25 @@ fn listing_reports_mtime_and_mode() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn extraction_restores_directory_mtimes() -> TestResult {
+    let (_guard, tmp) = temp_dir()?;
+    fs_err::create_dir_all(tmp.join("src/sub"))?;
+    fs_err::write(tmp.join("src/sub/f"), "x")?;
+    let dirs = [("src/sub", 1_500_000_000), ("src", 1_400_000_000)];
+    let at = |secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    for (dir, secs) in dirs {
+        let times = std::fs::FileTimes::new().set_modified(at(secs));
+        fs_err::set_times(tmp.join(dir), times)?;
+    }
+
+    run(&tmp, &["compress", "src", "-o", "a.7z"])?;
+    run(&tmp, &["decompress", "a.7z", "-o", "out"])?;
+
+    for (dir, secs) in dirs {
+        let restored = fs_err::metadata(tmp.join("out").join(dir))?.modified()?;
+        assert_eq!(restored, at(secs), "{dir}");
+    }
+    Ok(())
+}

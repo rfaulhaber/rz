@@ -191,3 +191,72 @@ fn times_after_2038_are_left_to_the_dos_field() -> TestResult {
     assert_eq!(zip.by_index(0)?.extra_data_fields().count(), 0);
     Ok(())
 }
+
+fn mtime(path: &Utf8Path) -> Result<i64, Box<dyn std::error::Error>> {
+    let meta = fs_err::symlink_metadata(path)?;
+    Ok(filetime::FileTime::from_last_modification_time(&meta).unix_seconds())
+}
+
+#[test]
+fn extraction_restores_mtimes() -> TestResult {
+    let (_guard, tmp) = temp_dir()?;
+    fs_err::create_dir_all(tmp.join("d/sub"))?;
+    write_at(&tmp.join("d/sub/f"), "x", T)?;
+    std::os::unix::fs::symlink("sub/f", tmp.join("d/link"))?;
+    let link_time = filetime::FileTime::from_unix_time(T + 10, 0);
+    filetime::set_symlink_file_times(tmp.join("d/link"), link_time, link_time)?;
+    for (dir, secs) in [("d/sub", T + 20), ("d", T + 30)] {
+        filetime::set_file_mtime(tmp.join(dir), filetime::FileTime::from_unix_time(secs, 0))?;
+    }
+    run(&tmp, WEST, &["compress", "d", "-o", "a.zip"])?;
+
+    run(&tmp, EAST, &["decompress", "a.zip", "-o", "out"])?;
+
+    for (path, secs) in [("d/sub/f", T), ("d/link", T + 10), ("d/sub", T + 20), ("d", T + 30)] {
+        assert_eq!(mtime(&tmp.join("out").join(path))?, secs, "{path}");
+    }
+    Ok(())
+}
+
+#[test]
+fn extraction_restores_the_mtime_of_a_read_only_file() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_guard, tmp) = temp_dir()?;
+    write_at(&tmp.join("f"), "x", T)?;
+    fs_err::set_permissions(tmp.join("f"), std::fs::Permissions::from_mode(0o444))?;
+    run(&tmp, WEST, &["compress", "f", "-o", "a.zip"])?;
+    run(&tmp, WEST, &["decompress", "a.zip", "-o", "out"])?;
+    assert_eq!(mtime(&tmp.join("out/f"))?, T);
+    Ok(())
+}
+
+#[test]
+fn extraction_reads_a_lone_dos_field_as_local_time() -> TestResult {
+    let (_guard, tmp) = temp_dir()?;
+    dos_only_zip(&tmp.join("a.zip"), 2)?;
+    run(&tmp, WEST, &["decompress", "a.zip", "-o", "out"])?;
+    // 02:40:00 five hours behind UTC.
+    assert_eq!(mtime(&tmp.join("out/a.txt"))?, T - 1 + 5 * 3600);
+    Ok(())
+}
+
+/// Without a usable time in the archive, "now" says more than 1970 would.
+#[test]
+fn extraction_leaves_the_mtime_alone_when_none_is_recorded() -> TestResult {
+    let (_guard, tmp) = temp_dir()?;
+    dos_only_zip(&tmp.join("a.zip"), 2)?;
+    // Zero out the date in the local and central headers: month and day 0.
+    let mut bytes = fs_err::read(tmp.join("a.zip"))?;
+    for (signature, date_at) in [(b"PK\x03\x04", 12), (b"PK\x01\x02", 14)] {
+        let start = bytes
+            .windows(4)
+            .position(|w| w == signature)
+            .ok_or("no header")?;
+        bytes[start + date_at..start + date_at + 2].fill(0);
+    }
+    fs_err::write(tmp.join("a.zip"), bytes)?;
+    run(&tmp, WEST, &["decompress", "a.zip", "-o", "out"])?;
+    assert!(mtime(&tmp.join("out/a.txt"))? > T);
+    Ok(())
+}

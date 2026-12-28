@@ -1304,39 +1304,45 @@ pub(crate) fn preserve_file_mode(
     Ok(())
 }
 
-/// Destinations of an archive's directory entries, relative to the output
-/// directory, with their recorded modes.
-pub(crate) type DirModes = Vec<(Utf8PathBuf, u32)>;
+/// What a zip or 7z archive records about a directory.
+pub(crate) struct DirMetadata {
+    /// Destination relative to the output directory.
+    pub(crate) dest: Utf8PathBuf,
+    pub(crate) mode: Option<u32>,
+    pub(crate) mtime: Option<u64>,
+}
 
-/// Apply recorded directory modes once extraction is over, so that a read-only
-/// directory cannot block its own contents.
+/// Apply recorded directory modes and mtimes once extraction is over: a
+/// read-only directory would block its own contents, and writing them would
+/// change its mtime.
 ///
 /// Callers run this after a failed extraction too: a private directory may
 /// already hold files, and it was created with the default mode.
-pub(crate) fn restore_dir_modes(
-    mut dirs: DirModes,
+pub(crate) fn restore_dir_metadata(
+    mut dirs: Vec<DirMetadata>,
     output: &Utf8Path,
     opts: &DecompressOpts<'_>,
 ) -> Result<()> {
-    #[cfg(unix)]
-    {
-        // Children first, while their parents are still accessible.
-        dirs.sort_by(|a, b| b.0.cmp(&a.0));
-        for (dest, mode) in dirs {
-            let path = output.join(dest);
-            // The extraction may not have reached this directory, or its name
-            // may belong to a symlink, which chmod would follow.
-            if !fs_err::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-                continue;
-            }
+    // Children first, while their parents are still accessible.
+    dirs.sort_by(|a, b| b.dest.cmp(&a.dest));
+    for dir in dirs {
+        let path = output.join(dir.dest);
+        // The extraction may not have reached this directory, or its name may
+        // belong to a symlink, which chmod would follow.
+        if !fs_err::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        #[cfg(unix)]
+        if let Some(mode) = dir.mode {
             let mode = extracted_mode(mode, opts);
             fs_err::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
         }
-    }
-    #[cfg(not(unix))]
-    {
-        dirs.clear();
-        let _ = (output, opts);
+        #[cfg(not(unix))]
+        let _ = (dir.mode, opts);
+        // Best effort, as for files.
+        if let Some(times) = dir.mtime.and_then(file_times) {
+            let _ = fs_err::set_times(&path, times);
+        }
     }
     Ok(())
 }
