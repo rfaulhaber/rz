@@ -845,13 +845,15 @@ fn tar_compressed_remove(
 
 // ── zip ──────────────────────────────────────────────────────────────────────
 
+/// Map the names in a zip to their mtimes.  Directories are listed without the
+/// slash at the end.
 fn zip_index(archive: &Utf8Path) -> Result<HashMap<String, u64>> {
     let file = fs_err::File::open(archive)?;
     let mut a = zip::ZipArchive::new(file)?;
     let mut idx = HashMap::new();
     for i in 0..a.len() {
         let entry = a.by_index_raw(i)?;
-        let name = entry.name()?.into_owned();
+        let name = entry.name()?.trim_end_matches('/').to_owned();
         let mtime = crate::zip::entry_mtime(&entry);
         // The DOS field drops the odd second, so a file is only newer once it
         // is past the last second the field can stand for.
@@ -883,16 +885,16 @@ enum PlannedZipEntry {
         name: String,
         fs_path: Utf8PathBuf,
     },
-    /// Bare directory entry, emitted only under `--no-recursion`.
     Dir {
         name: String,
+        fs_path: Utf8PathBuf,
     },
 }
 
 impl PlannedZipEntry {
     fn name(&self) -> &str {
         match self {
-            Self::File { name, .. } | Self::Symlink { name, .. } | Self::Dir { name } => name,
+            Self::File { name, .. } | Self::Symlink { name, .. } | Self::Dir { name, .. } => name,
         }
     }
 }
@@ -954,18 +956,22 @@ fn plan_zip_entries(
         }
         if meta.is_dir() {
             if opts.no_recursion {
-                planned.push(PlannedZipEntry::Dir { name });
+                if should_add_zip_entry(&name, &meta, archive_idx) {
+                    let fs_path = input.clone();
+                    planned.push(PlannedZipEntry::Dir { name, fs_path });
+                }
                 continue;
             }
             filter::walk_dir(input, &name, opts, &mut |entry| {
-                if entry.is_dir {
-                    // Directory entries carry no data; unzippers materialise
-                    // the leading path components of each file anyway, so the
-                    // archive's existing ones are left alone.
-                    return Ok(());
-                }
                 let meta = filter::input_metadata(&entry.fs_path, opts.follow_symlinks)?;
                 if !should_add_zip_entry(&entry.archive_name, &meta, archive_idx) {
+                    return Ok(());
+                }
+                if entry.is_dir {
+                    planned.push(PlannedZipEntry::Dir {
+                        name: entry.archive_name,
+                        fs_path: entry.fs_path,
+                    });
                     return Ok(());
                 }
                 if filter::skip_unarchivable_special(&meta, &entry.archive_name) {
@@ -1001,6 +1007,7 @@ fn zip_rewrite_with(
     let mut src = zip::ZipArchive::new(in_file)?;
     let out = OutputFile::create(archive)?;
     let mut dst = zip::ZipWriter::new(out.writer()?);
+    dst.set_raw_comment(src.comment().into())?;
 
     for i in 0..src.len() {
         let skip = superseded.contains(src.by_index_raw(i)?.name()?.trim_end_matches('/'));
@@ -1017,7 +1024,9 @@ fn zip_rewrite_with(
 
     for entry in planned {
         match entry {
-            PlannedZipEntry::Dir { name } => {
+            PlannedZipEntry::Dir { name, fs_path } => {
+                let meta = filter::input_metadata(fs_path, opts.follow_symlinks)?;
+                let options = crate::zip::with_file_metadata(options, &meta)?;
                 dst.add_directory(format!("{name}/"), options)?;
             }
             PlannedZipEntry::Symlink { name, fs_path } => {
@@ -1055,6 +1064,7 @@ fn zip_remove(archive: &Utf8Path, paths: &NamedPaths) -> Result<()> {
     let mut src = zip::ZipArchive::new(in_file)?;
     let out = OutputFile::create(archive)?;
     let mut dst = zip::ZipWriter::new(out.writer()?);
+    dst.set_raw_comment(src.comment().into())?;
 
     for i in 0..src.len() {
         let name = src.by_index_raw(i)?.name()?.into_owned();
