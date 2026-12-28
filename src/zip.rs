@@ -696,7 +696,8 @@ pub fn decompress_to_writer<W: std::io::Write>(
             };
 
         opts.progress.set_entry(display_path.as_str());
-        io::copy(&mut entry, writer)?;
+        let written = io::copy(&mut entry, writer)?;
+        opts.progress.inc(written);
     }
     Ok(())
 }

@@ -465,8 +465,9 @@ pub fn decompress_to_writer<W: std::io::Write>(
         } else {
             opts.progress.set_entry(&entry.name);
         }
-        std::io::copy(reader, writer)
+        let written = std::io::copy(reader, writer)
             .map_err(|e| sevenz_rust2::Error::Io(e, "decompress to writer".into()))?;
+        opts.progress.inc(written);
         Ok(true)
     })?;
     Ok(())
