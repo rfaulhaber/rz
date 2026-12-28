@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::Arc;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -8,7 +9,8 @@ use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::{Error, Result};
 use crate::filter;
-use crate::progress::ArchiveFile;
+use crate::parallel::OrderedJobs;
+use crate::progress::{ArchiveFile, ProgressReport};
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 // ── Compress ──────────────────────────────────────────────────────────────────
@@ -26,7 +28,7 @@ const LARGE_FILE_SIZE: u64 = zip::ZIP64_BYTES_THR - 16 * 1024 * 1024;
 ///
 /// Not used for symlink entries: the `zip` crate sets their mode (`S_IFLNK`)
 /// itself, and overriding it would break symlink round-tripping.
-pub(crate) fn with_file_metadata<'k>(
+fn with_file_metadata<'k>(
     options: zip::write::FileOptions<'k, 'k, ()>,
     meta: &std::fs::Metadata,
 ) -> Result<FullFileOptions<'k, 'k>> {
@@ -163,10 +165,207 @@ fn local_to_epoch(local: time::PrimitiveDateTime) -> Option<i64> {
 /// Level 0 — what `--store` maps to — means "no compression", but the crate's
 /// deflate range starts at 1 and its `Stored` method rejects *any* explicit
 /// level, so the method and the level have to be chosen together.
-pub(crate) fn compression_settings(level: Option<u32>) -> (CompressionMethod, Option<i64>) {
+fn compression_settings(level: Option<u32>) -> (CompressionMethod, Option<i64>) {
     match level {
         Some(0) => (CompressionMethod::Stored, None),
         other => (CompressionMethod::Deflated, other.map(i64::from)),
+    }
+}
+
+/// A file, directory or symlink that is to be stored.
+pub(crate) struct ZipItem {
+    /// Name in the archive.  Directories have no slash at the end here.
+    pub(crate) name: String,
+    fs_path: Utf8PathBuf,
+    meta: std::fs::Metadata,
+}
+
+impl ZipItem {
+    /// `meta` comes from [`filter::input_metadata`], so it describes a symlink
+    /// only if the link itself is to be stored.
+    pub(crate) fn new(name: String, fs_path: Utf8PathBuf, meta: std::fs::Metadata) -> Self {
+        Self {
+            name,
+            fs_path,
+            meta,
+        }
+    }
+
+    /// Add this item to `zip`.  Returns how much data it has, or `None` for a
+    /// directory.
+    fn write<W: io::Write + io::Seek>(
+        &self,
+        zip: &mut ZipWriter<W>,
+        settings: &ItemSettings,
+    ) -> Result<Option<u64>> {
+        let mut options = SimpleFileOptions::default()
+            .compression_method(settings.method)
+            .compression_level(settings.level);
+        if let Some(password) = &settings.password {
+            options = options.with_aes_encryption(AesMode::Aes256, password.as_str());
+        }
+
+        if self.meta.is_symlink() {
+            let target = fs_err::read_link(&self.fs_path)?;
+            let target = target
+                .to_str()
+                .ok_or_else(|| Error::InvalidUtf8Path(target.display().to_string()))?;
+            // The mode is left to the crate, which sets `S_IFLNK | 0o777`.
+            // Windows tools may extract the entry as a text file.
+            zip.add_symlink(&self.name, target, with_mtime(options, &self.meta)?)?;
+            return Ok(Some(target.len() as u64));
+        }
+
+        let options = with_file_metadata(options, &self.meta)?;
+        if self.meta.is_dir() {
+            zip.add_directory(format!("{}/", self.name), options)?;
+            return Ok(None);
+        }
+        zip.start_file(&self.name, options)?;
+        let mut file = fs_err::File::open(&self.fs_path)?;
+        Ok(Some(io::copy(&mut file, zip)?))
+    }
+}
+
+struct ItemSettings {
+    method: CompressionMethod,
+    level: Option<i64>,
+    password: Option<String>,
+}
+
+/// Small files are compressed together until they reach this size.
+const BATCH_SIZE: u64 = 1024 * 1024;
+
+/// What an item counts for in addition to its data, so that a batch does not
+/// collect any number of empty files.
+const ITEM_COST: u64 = 1024;
+
+/// Larger files are compressed directly into the archive, one after the other,
+/// so that their compressed data does not have to fit in memory.
+const MAX_PARALLEL_FILE: u64 = 32 * 1024 * 1024;
+
+/// How much input for each thread may be on its way.
+const INPUT_PER_THREAD: u64 = 16 * 1024 * 1024;
+
+/// Compresses items in parallel and adds them to an archive in order.
+///
+/// The threads write small archives in memory, whose entries are then copied as
+/// they are.  The result is the same as if one thread had written everything.
+pub(crate) struct ZipPacker<'a, W: io::Write + io::Seek> {
+    zip: ZipWriter<W>,
+    settings: Arc<ItemSettings>,
+    progress: &'a dyn ProgressReport,
+    batch: Vec<ZipItem>,
+    batch_cost: u64,
+    jobs: OrderedJobs<Result<PackedBatch>>,
+}
+
+struct PackedBatch {
+    archive: ZipArchive<io::Cursor<Vec<u8>>>,
+    /// Names and sizes, for the progress report.
+    written: Vec<(String, u64)>,
+}
+
+fn pack_batch(items: Vec<ZipItem>, settings: &ItemSettings) -> Result<PackedBatch> {
+    let mut zip = ZipWriter::new(io::Cursor::new(Vec::new()));
+    let mut written = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(size) = item.write(&mut zip, settings)? {
+            written.push((item.name, size));
+        }
+    }
+    Ok(PackedBatch {
+        archive: zip.finish_into_readable()?,
+        written,
+    })
+}
+
+impl<'a, W: io::Write + io::Seek> ZipPacker<'a, W> {
+    pub(crate) fn new(zip: ZipWriter<W>, opts: &CompressOpts<'a>) -> Self {
+        let (method, level) = compression_settings(opts.level);
+        let threads = rayon::current_num_threads() as u64;
+        Self {
+            zip,
+            settings: Arc::new(ItemSettings {
+                method,
+                level,
+                password: opts.password.clone(),
+            }),
+            progress: opts.progress,
+            batch: Vec::new(),
+            batch_cost: 0,
+            jobs: OrderedJobs::new(threads * INPUT_PER_THREAD),
+        }
+    }
+
+    pub(crate) fn add(&mut self, item: ZipItem) -> Result<()> {
+        let size = if item.meta.is_file() { item.meta.len() } else { 0 };
+        // Without compression and encryption there is no work to share out.
+        let only_copies =
+            self.settings.method == CompressionMethod::Stored && self.settings.password.is_none();
+        if only_copies || size > MAX_PARALLEL_FILE {
+            self.start_batch()?;
+            while self.write_next()? {}
+            return self.write_directly(&item);
+        }
+
+        self.batch.push(item);
+        self.batch_cost += size + ITEM_COST;
+        if self.batch_cost >= BATCH_SIZE {
+            self.start_batch()?;
+        }
+        Ok(())
+    }
+
+    /// Write everything that is still missing and return the archive, which is
+    /// not finished.
+    pub(crate) fn finish(mut self) -> Result<ZipWriter<W>> {
+        if self.jobs.is_empty() {
+            // Small archives are not worth starting the thread pool.
+            for item in std::mem::take(&mut self.batch) {
+                self.write_directly(&item)?;
+            }
+        } else {
+            self.start_batch()?;
+            while self.write_next()? {}
+        }
+        Ok(self.zip)
+    }
+
+    fn write_directly(&mut self, item: &ZipItem) -> Result<()> {
+        if let Some(size) = item.write(&mut self.zip, &self.settings)? {
+            self.progress.set_entry(&item.name);
+            self.progress.inc(size);
+        }
+        Ok(())
+    }
+
+    fn start_batch(&mut self) -> Result<()> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        let cost = std::mem::take(&mut self.batch_cost);
+        while !self.jobs.has_room(cost) {
+            self.write_next()?;
+        }
+        let items = std::mem::take(&mut self.batch);
+        let settings = Arc::clone(&self.settings);
+        self.jobs.start(cost, move || pack_batch(items, &settings));
+        Ok(())
+    }
+
+    /// Add the entries of the oldest job.  Returns whether there was one.
+    fn write_next(&mut self) -> Result<bool> {
+        let Some(packed) = self.jobs.next()? else {
+            return Ok(false);
+        };
+        let packed = packed?;
+        self.zip.merge_archive(packed.archive)?;
+        for (name, size) in packed.written {
+            self.progress.set_entry(&name);
+            self.progress.inc(size);
+        }
+        Ok(true)
     }
 }
 
@@ -179,135 +378,26 @@ fn write_archive(
     inputs: &[Utf8PathBuf],
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
-    let mut zip = ZipWriter::new(std::io::BufWriter::new(file));
+    let mut packer = ZipPacker::new(ZipWriter::new(io::BufWriter::new(file)), opts);
 
-    let (method, level) = compression_settings(opts.level);
-    let base_options = SimpleFileOptions::default()
-        .compression_method(method)
-        .compression_level(level);
-
-    // When encryption is active the lifetime of `FileOptions` is tied to the
-    // password string, so we must hold the two branches separately.
-    // When encryption is active the lifetime of `FileOptions` is tied to the
-    // password string.  Both `FileOptions<'static, ()>` (no password) and
-    // `FileOptions<'_, ()>` (with password) satisfy the same trait bounds, so
-    // we dispatch through the same helpers — just from two branches to keep the
-    // borrow checker happy about the lifetime of `options`.
-    if let Some(ref pwd) = opts.password {
-        let options = base_options.with_aes_encryption(AesMode::Aes256, pwd.as_str());
-        for input in inputs {
-            let meta = filter::input_metadata(input, opts.follow_symlinks)?;
-            let name = filter::input_base_name(input)?;
-            if !opts.follow_symlinks && meta.file_type().is_symlink() {
-                write_symlink_entry(&mut zip, input, &name, options, opts)?;
-            } else if meta.is_dir() {
-                if opts.no_recursion {
-                    zip.add_directory(format!("{name}/"), with_file_metadata(options, &meta)?)?;
-                } else {
-                    add_dir_walked(&mut zip, input, &name, options, opts)?;
+    for input in inputs {
+        let meta = filter::input_metadata(input, opts.follow_symlinks)?;
+        let name = filter::input_base_name(input)?;
+        if meta.is_dir() && !opts.no_recursion {
+            filter::walk_dir(input, &name, opts, &mut |entry| {
+                let meta = filter::input_metadata(&entry.fs_path, opts.follow_symlinks)?;
+                if filter::skip_unarchivable_special(&meta, &entry.archive_name) {
+                    return Ok(());
                 }
-            } else if !filter::skip_unarchivable_special(&meta, &name) {
-                zip.start_file(&name, with_file_metadata(options, &meta)?)?;
-                let mut f = fs_err::File::open(input)?;
-                let size = io::copy(&mut f, &mut zip)?;
-                opts.progress.set_entry(&name);
-                opts.progress.inc(size);
-            }
-        }
-    } else {
-        for input in inputs {
-            let meta = filter::input_metadata(input, opts.follow_symlinks)?;
-            let name = filter::input_base_name(input)?;
-            if !opts.follow_symlinks && meta.file_type().is_symlink() {
-                write_symlink_entry(&mut zip, input, &name, base_options, opts)?;
-            } else if meta.is_dir() {
-                if opts.no_recursion {
-                    zip.add_directory(format!("{name}/"), with_file_metadata(base_options, &meta)?)?;
-                } else {
-                    add_dir_walked(&mut zip, input, &name, base_options, opts)?;
-                }
-            } else if !filter::skip_unarchivable_special(&meta, &name) {
-                zip.start_file(&name, with_file_metadata(base_options, &meta)?)?;
-                let mut f = fs_err::File::open(input)?;
-                let size = io::copy(&mut f, &mut zip)?;
-                opts.progress.set_entry(&name);
-                opts.progress.inc(size);
-            }
+                packer.add(ZipItem::new(entry.archive_name, entry.fs_path, meta))
+            })?;
+        } else if !filter::skip_unarchivable_special(&meta, &name) {
+            packer.add(ZipItem::new(name, input.clone(), meta))?;
         }
     }
 
+    let zip = packer.finish()?;
     zip.finish()?.into_inner().map_err(|e| e.into_error())?;
-    Ok(())
-}
-
-/// Walk a directory using [`filter::walk_dir`] and add entries to a zip archive.
-/// Handles symlinks, regular files, and subdirectories.
-fn add_dir_walked<'k>(
-    zip: &mut ZipWriter<std::io::BufWriter<fs_err::File>>,
-    dir: &Utf8Path,
-    prefix: &str,
-    options: zip::write::FileOptions<'k, 'k, ()>,
-    opts: &CompressOpts<'_>,
-) -> Result<()> {
-    filter::walk_dir(dir, prefix, opts, &mut |entry| {
-        let link_meta = fs_err::symlink_metadata(&entry.fs_path)?;
-        let is_symlink = !opts.follow_symlinks && link_meta.file_type().is_symlink();
-
-        if is_symlink {
-            write_symlink_entry(zip, &entry.fs_path, &entry.archive_name, options, opts)?;
-        } else {
-            // Store the mode of the object actually being archived — the target
-            // when following a symlink, the entry itself otherwise.
-            let meta = if opts.follow_symlinks && link_meta.file_type().is_symlink() {
-                filter::input_metadata(&entry.fs_path, true)?
-            } else {
-                link_meta
-            };
-            if !entry.is_dir && filter::skip_unarchivable_special(&meta, &entry.archive_name) {
-                return Ok(());
-            }
-            let entry_options = with_file_metadata(options, &meta)?;
-            if entry.is_dir {
-                zip.add_directory(format!("{}/", entry.archive_name), entry_options)?;
-            } else {
-                zip.start_file(&entry.archive_name, entry_options)?;
-                let mut f = fs_err::File::open(&entry.fs_path)?;
-                let size = io::copy(&mut f, zip)?;
-                opts.progress.set_entry(&entry.archive_name);
-                opts.progress.inc(size);
-            }
-        }
-        Ok(())
-    })
-}
-
-/// Store a symlink as a symlink entry (POSIX-style, with `S_IFLNK` mode and
-/// the link target as the entry content). The `zip` crate sets `0o777`
-/// permissions by default; Windows unzip tools may materialise this as a
-/// regular text file containing the target path.
-///
-/// Generic over the writer so the modify-path rewrite (`ZipWriter<File>`)
-/// shares it with compress (`ZipWriter<BufWriter<File>>`) — appending a
-/// symlink used to go through `File::open`, silently dereferencing it into a
-/// regular file.
-pub(crate) fn write_symlink_entry<'k, W: io::Write + io::Seek>(
-    zip: &mut ZipWriter<W>,
-    link_path: &Utf8Path,
-    archive_name: &str,
-    options: zip::write::FileOptions<'k, 'k, ()>,
-    opts: &CompressOpts<'_>,
-) -> Result<()> {
-    let target = fs_err::read_link(link_path)?;
-    let target_str = target
-        .to_str()
-        .ok_or_else(|| Error::InvalidUtf8Path(target.display().to_string()))?;
-    // Stamp the link's own mtime; the default would record the moment of
-    // compression.  The mode is left to the crate (S_IFLNK | 0o777) — see the
-    // doc comment.
-    let options = with_mtime(options, &fs_err::symlink_metadata(link_path)?)?;
-    zip.add_symlink(archive_name, target_str, options)?;
-    opts.progress.set_entry(archive_name);
-    opts.progress.inc(target_str.len() as u64);
     Ok(())
 }
 
@@ -928,6 +1018,75 @@ mod tests {
                 "size {size}"
             );
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod packer_tests {
+    use std::io::Cursor;
+
+    use camino::Utf8Path;
+    use globset::GlobSet;
+    use zip::ZipWriter;
+
+    use super::{BATCH_SIZE, ItemSettings, ZipItem, ZipPacker, compression_settings};
+    use crate::{CompressOpts, filter};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    /// Directories, empty and small files, and one larger than a batch.
+    fn write_files(root: &Utf8Path) -> TestResult {
+        for i in 0..200usize {
+            let dir = root.join(format!("d{}", i / 20));
+            fs_err::create_dir_all(&dir)?;
+            let len = match i {
+                77 => usize::try_from(BATCH_SIZE)? * 2,
+                _ => i * 173,
+            };
+            let content: Vec<u8> = (0..len).map(|b| (b * i / 7 % 251) as u8).collect();
+            fs_err::write(dir.join(format!("f{i}")), content)?;
+        }
+        Ok(())
+    }
+
+    fn items(root: &Utf8Path) -> crate::error::Result<Vec<ZipItem>> {
+        let mut items = Vec::new();
+        let opts = CompressOpts::new(None, GlobSet::empty());
+        filter::walk_dir(root, "root", &opts, &mut |entry| {
+            let meta = filter::input_metadata(&entry.fs_path, false)?;
+            items.push(ZipItem::new(entry.archive_name, entry.fs_path, meta));
+            Ok(())
+        })?;
+        Ok(items)
+    }
+
+    #[test]
+    fn packing_in_parallel_gives_the_same_bytes_as_one_thread() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let root = Utf8Path::from_path(dir.path()).ok_or("temp dir is not UTF-8")?;
+        write_files(root)?;
+
+        let mut serial = ZipWriter::new(Cursor::new(Vec::new()));
+        let (method, level) = compression_settings(None);
+        let settings = ItemSettings {
+            method,
+            level,
+            password: None,
+        };
+        for item in items(root)? {
+            item.write(&mut serial, &settings)?;
+        }
+
+        let opts = CompressOpts::new(None, GlobSet::empty());
+        let mut packer = ZipPacker::new(ZipWriter::new(Cursor::new(Vec::new())), &opts);
+        for item in items(root)? {
+            packer.add(item)?;
+        }
+        assert!(!packer.jobs.is_empty(), "nothing ran in parallel");
+
+        let serial = serial.finish()?.into_inner();
+        assert!(packer.finish()?.finish()?.into_inner() == serial);
         Ok(())
     }
 }

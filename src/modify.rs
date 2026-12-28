@@ -24,6 +24,7 @@ use crate::error::{Error, Result};
 use crate::filter::{self, NamedPaths};
 use crate::output::{FileId, OutputFile};
 use crate::tar_encoder::TarEncoder;
+use crate::zip::{ZipItem, ZipPacker};
 use crate::CompressOpts;
 
 /// `Append` always writes the new entry; `Update` only writes it when the
@@ -559,46 +560,6 @@ fn zip_has_encrypted_entries(archive: &Utf8Path) -> Result<bool> {
     Ok(false)
 }
 
-/// An entry the append/update walk decided to write, resolved before the
-/// output is opened so the rewrite knows which archived names it supersedes.
-enum PlannedZipEntry {
-    File {
-        name: String,
-        fs_path: Utf8PathBuf,
-    },
-    /// Symlink stored as a symlink entry (compress-side semantics) rather
-    /// than being dereferenced into a regular file.
-    Symlink {
-        name: String,
-        fs_path: Utf8PathBuf,
-    },
-    Dir {
-        name: String,
-        fs_path: Utf8PathBuf,
-    },
-}
-
-impl PlannedZipEntry {
-    fn name(&self) -> &str {
-        match self {
-            Self::File { name, .. } | Self::Symlink { name, .. } | Self::Dir { name, .. } => name,
-        }
-    }
-}
-
-/// Plan a walked filesystem object as the right zip entry kind: a symlink
-/// entry when it is a symlink and links are not being followed, a regular
-/// file otherwise.
-fn plan_zip_file(name: String, fs_path: Utf8PathBuf, follow_symlinks: bool) -> Result<PlannedZipEntry> {
-    let is_symlink =
-        !follow_symlinks && fs_err::symlink_metadata(&fs_path)?.file_type().is_symlink();
-    Ok(if is_symlink {
-        PlannedZipEntry::Symlink { name, fs_path }
-    } else {
-        PlannedZipEntry::File { name, fs_path }
-    })
-}
-
 fn zip_append(
     archive: &Utf8Path,
     inputs: &[Utf8PathBuf],
@@ -624,7 +585,7 @@ fn zip_append(
     // rejects any name already there, which is exactly the case `update` hits.
     // Rewriting instead lets a planned entry supersede the archived copy —
     // Info-ZIP's behaviour — and keeps the original intact on failure.
-    zip_rewrite_with(archive, &planned, opts)
+    zip_rewrite_with(archive, planned, opts)
 }
 
 /// Resolve which filesystem entries an append/update would write, without
@@ -633,7 +594,7 @@ fn plan_zip_entries(
     inputs: &[Utf8PathBuf],
     opts: &CompressOpts<'_>,
     archive_idx: Option<&HashMap<String, u64>>,
-) -> Result<Vec<PlannedZipEntry>> {
+) -> Result<Vec<ZipItem>> {
     let mut planned = Vec::new();
     for input in inputs {
         let meta = filter::input_metadata(input, opts.follow_symlinks)?;
@@ -644,8 +605,7 @@ fn plan_zip_entries(
         if meta.is_dir() {
             if opts.no_recursion {
                 if should_add_zip_entry(&name, &meta, archive_idx) {
-                    let fs_path = input.clone();
-                    planned.push(PlannedZipEntry::Dir { name, fs_path });
+                    planned.push(ZipItem::new(name, input.clone(), meta));
                 }
                 continue;
             }
@@ -654,28 +614,17 @@ fn plan_zip_entries(
                 if !should_add_zip_entry(&entry.archive_name, &meta, archive_idx) {
                     return Ok(());
                 }
-                if entry.is_dir {
-                    planned.push(PlannedZipEntry::Dir {
-                        name: entry.archive_name,
-                        fs_path: entry.fs_path,
-                    });
-                    return Ok(());
-                }
                 if filter::skip_unarchivable_special(&meta, &entry.archive_name) {
                     return Ok(());
                 }
-                planned.push(plan_zip_file(
-                    entry.archive_name,
-                    entry.fs_path,
-                    opts.follow_symlinks,
-                )?);
+                planned.push(ZipItem::new(entry.archive_name, entry.fs_path, meta));
                 Ok(())
             })?;
         } else if should_add_zip_entry(&name, &meta, archive_idx) {
             if filter::skip_unarchivable_special(&meta, &name) {
                 continue;
             }
-            planned.push(plan_zip_file(name, input.clone(), opts.follow_symlinks)?);
+            planned.push(ZipItem::new(name, input.clone(), meta));
         }
     }
     Ok(planned)
@@ -685,10 +634,10 @@ fn plan_zip_entries(
 /// the planned entries.
 fn zip_rewrite_with(
     archive: &Utf8Path,
-    planned: &[PlannedZipEntry],
+    planned: Vec<ZipItem>,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
-    let superseded: HashSet<&str> = planned.iter().map(PlannedZipEntry::name).collect();
+    let superseded: HashSet<&str> = planned.iter().map(|item| item.name.as_str()).collect();
 
     let in_file = fs_err::File::open(archive)?;
     let mut src = zip::ZipArchive::new(in_file)?;
@@ -704,33 +653,11 @@ fn zip_rewrite_with(
         dst.raw_copy_file(src.by_index_raw(i)?)?;
     }
 
-    let (method, level) = crate::zip::compression_settings(opts.level);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(method)
-        .compression_level(level);
-
-    for entry in planned {
-        match entry {
-            PlannedZipEntry::Dir { name, fs_path } => {
-                let meta = filter::input_metadata(fs_path, opts.follow_symlinks)?;
-                let options = crate::zip::with_file_metadata(options, &meta)?;
-                dst.add_directory(format!("{name}/"), options)?;
-            }
-            PlannedZipEntry::Symlink { name, fs_path } => {
-                crate::zip::write_symlink_entry(&mut dst, fs_path, name, options, opts)?;
-            }
-            PlannedZipEntry::File { name, fs_path } => {
-                let meta = filter::input_metadata(fs_path, opts.follow_symlinks)?;
-                dst.start_file(name, crate::zip::with_file_metadata(options, &meta)?)?;
-                let mut f = fs_err::File::open(fs_path)?;
-                let size = std::io::copy(&mut f, &mut dst)?;
-                opts.progress.set_entry(name);
-                opts.progress.inc(size);
-            }
-        }
+    let mut packer = ZipPacker::new(dst, opts);
+    for item in planned {
+        packer.add(item)?;
     }
-
-    dst.finish()?;
+    packer.finish()?.finish()?;
     out.commit()
 }
 
