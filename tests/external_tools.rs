@@ -220,6 +220,29 @@ fn tar_extracts_rz_archives() -> TestResult {
 }
 
 #[test]
+fn xz_finds_several_blocks_in_a_large_archive() -> TestResult {
+    if !have(&["xz"])? {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let dir = Utf8Path::from_path(dir.path()).ok_or("temp dir is not UTF-8")?;
+    fs_err::write(dir.join("large"), b"some text\n".repeat(300_000))?;
+    // Level 0 has the smallest blocks.
+    run(rz(dir).args(["compress", "large", "--level", "0", "-o", "a.tar.xz"]))?;
+
+    let list = run(command("xz", dir).args(["--robot", "--list", "a.tar.xz"]))?;
+    let list = String::from_utf8(list.stdout)?;
+    let totals: Vec<&str> = list
+        .lines()
+        .find_map(|line| line.strip_prefix("totals\t"))
+        .ok_or("xz printed no totals")?
+        .split('\t')
+        .collect();
+    assert_eq!(totals[..2], ["1", "3"], "streams and blocks in:\n{list}");
+    Ok(())
+}
+
+#[test]
 fn unzip_extracts_rz_archives() -> TestResult {
     if !have(&["unzip"])? {
         return Ok(());

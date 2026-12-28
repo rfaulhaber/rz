@@ -5,6 +5,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use crate::error::Result;
 use crate::filter;
 use crate::output::create_archive;
+use crate::parallel;
 use crate::progress::ArchiveFile;
 use crate::tar_encoder::{self, TarEncoder};
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
@@ -53,15 +54,34 @@ fn write_archive<W: std::io::Write>(
 }
 
 /// Compress the data written to it into `writer`, at level 6 by default.
+///
+/// Both libraries compress independent blocks in threads of their own.  The size
+/// of the blocks depends on the level alone, so that the output does not change
+/// with the number of threads.
 pub(crate) fn encoder<'a, W: Write + 'a>(
     writer: W,
     level: Option<u32>,
 ) -> Result<Box<dyn TarEncoder<W> + 'a>> {
     let level = validate_level(level.unwrap_or(6))?;
+    let block_size = parallel::lzma_block_size(level);
+    let threads = parallel::lzma_threads(level);
     #[cfg(feature = "xz2")]
-    let encoder = xz2::write::XzEncoder::new(writer, level);
+    let encoder = {
+        let stream = xz2::stream::MtStreamBuilder::new()
+            .preset(level)
+            .check(xz2::stream::Check::Crc64)
+            .block_size(block_size.get())
+            .threads(threads)
+            .encoder()
+            .map_err(io::Error::from)?;
+        xz2::write::XzEncoder::new_stream(writer, stream)
+    };
     #[cfg(not(feature = "xz2"))]
-    let encoder = lzma_rust2::XzWriter::new(writer, lzma_rust2::XzOptions::with_preset(level))?;
+    let encoder = {
+        let mut options = lzma_rust2::XzOptions::with_preset(level);
+        options.set_block_size(Some(block_size));
+        lzma_rust2::XzWriterMt::new(writer, options, threads)?
+    };
     Ok(Box::new(encoder))
 }
 
@@ -73,7 +93,7 @@ impl<W: Write> TarEncoder<W> for xz2::write::XzEncoder<W> {
 }
 
 #[cfg(not(feature = "xz2"))]
-impl<W: Write> TarEncoder<W> for lzma_rust2::XzWriter<W> {
+impl<W: Write> TarEncoder<W> for lzma_rust2::XzWriterMt<W> {
     fn finish(self: Box<Self>) -> io::Result<W> {
         (*self).finish()
     }

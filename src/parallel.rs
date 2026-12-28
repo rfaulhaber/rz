@@ -3,18 +3,36 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::num::NonZeroU64;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+use lzma_rust2::LzmaOptions;
+
 /// How much memory the threads that compress one archive may use together.
-#[cfg(feature = "zstd")]
 const MEMORY_BUDGET: u64 = 2 << 30;
 
 /// How many threads to use when each of them needs this much memory.
-#[cfg(feature = "zstd")]
 pub(crate) fn threads_within_budget(memory_per_thread: u64) -> u32 {
     let affordable = u32::try_from(MEMORY_BUDGET / memory_per_thread.max(1)).unwrap_or(u32::MAX);
     let available = u32::try_from(rayon::current_num_threads()).unwrap_or(u32::MAX);
     available.min(affordable).max(1)
+}
+
+/// How much data LZMA compresses at a time, by level: three times the size of the
+/// dictionary, which is also what `xz` uses.  Smaller blocks compress worse,
+/// because each one starts with an empty dictionary.
+pub(crate) fn lzma_block_size(level: u32) -> NonZeroU64 {
+    let dictionary = LzmaOptions::with_preset(level).dict_size;
+    NonZeroU64::new(u64::from(dictionary) * 3).map_or(MIN_LZMA_BLOCK, |size| size.max(MIN_LZMA_BLOCK))
+}
+
+const MIN_LZMA_BLOCK: NonZeroU64 = NonZeroU64::MIN.saturating_add(1024 * 1024 - 1);
+
+/// How many LZMA blocks to compress at the same time, by level.
+pub(crate) fn lzma_threads(level: u32) -> u32 {
+    let encoder = u64::from(LzmaOptions::with_preset(level).get_memory_usage()) * 1024;
+    // The block itself and its result, at worst.
+    threads_within_budget(encoder + 2 * lzma_block_size(level).get())
 }
 
 /// Jobs that are running, or finished and waiting for their turn.
@@ -91,12 +109,30 @@ fn wait<T>(receiver: &Receiver<T>) -> Option<T> {
 mod tests {
     use std::time::Duration;
 
-    use super::OrderedJobs;
+    use super::{OrderedJobs, lzma_block_size, lzma_threads, threads_within_budget};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     fn results(jobs: &mut OrderedJobs<u64>) -> std::io::Result<Vec<u64>> {
         std::iter::from_fn(|| jobs.next().transpose()).collect()
+    }
+
+    #[test]
+    fn threads_are_limited_by_memory_but_never_zero() -> TestResult {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build()?;
+        pool.install(|| {
+            assert_eq!(threads_within_budget(1), 16);
+            assert_eq!(threads_within_budget(512 << 20), 4);
+            assert_eq!(threads_within_budget(u64::MAX), 1);
+            assert!(lzma_threads(9) < lzma_threads(6));
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn lzma_blocks_are_the_size_that_xz_uses() {
+        let sizes = [0, 1, 6, 9].map(|level| lzma_block_size(level).get() >> 20);
+        assert_eq!(sizes, [1, 3, 24, 192]);
     }
 
     #[test]
