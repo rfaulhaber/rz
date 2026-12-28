@@ -1722,8 +1722,8 @@ pub fn build_excludes(patterns: Vec<String>, pattern_files: &[Utf8PathBuf]) -> R
 
 // ── Pattern / path file readers ─────────────────────────────────────────────
 
-/// Read non-empty, non-comment lines from a file (one per line).
-/// Blank lines and lines starting with `#` are ignored.
+/// Read the lines of a file, except for blank ones and those whose first
+/// character after any whitespace is `#`.
 fn read_lines_from_file(path: &Utf8Path) -> Result<Vec<String>> {
     let file = fs_err::File::open(path)?;
     let reader = std::io::BufReader::new(file);
@@ -1731,22 +1731,25 @@ fn read_lines_from_file(path: &Utf8Path) -> Result<Vec<String>> {
     for line in reader.lines() {
         let line = line?;
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
+        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            lines.push(line);
         }
-        lines.push(trimmed.to_owned());
     }
     Ok(lines)
 }
 
-/// Read glob patterns from a file, one per line.
-/// Blank lines and lines starting with `#` are ignored.
+/// Read glob patterns from a file, one per line, ignoring whitespace around
+/// them.  Blank lines and lines starting with `#` are skipped.
 pub fn read_patterns_from_file(path: &Utf8Path) -> Result<Vec<String>> {
-    read_lines_from_file(path)
+    Ok(read_lines_from_file(path)?
+        .into_iter()
+        .map(|line| line.trim().to_owned())
+        .collect())
 }
 
-/// Read file paths from a file, one per line.
-/// Blank lines and lines starting with `#` are ignored.
+/// Read file paths from a file, one per line.  Whitespace is part of the path.
+/// Blank lines and lines starting with `#` are skipped; `./#name` stands for a
+/// file with such a name.
 pub fn read_paths_from_file(path: &Utf8Path) -> Result<Vec<Utf8PathBuf>> {
     Ok(read_lines_from_file(path)?
         .into_iter()

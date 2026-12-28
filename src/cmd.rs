@@ -85,6 +85,9 @@ pub enum Command {
         exclude_from: Vec<Utf8PathBuf>,
 
         /// Read input file list from a file (one path per line)
+        ///
+        /// Spaces count as part of the path.  Blank lines and lines starting
+        /// with `#` are skipped; write `./#name` for a file with such a name.
         #[arg(short = 'T', long)]
         files_from: Option<Utf8PathBuf>,
 
