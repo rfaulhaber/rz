@@ -18,6 +18,7 @@ name = "rz"
 [features]
 xz2 = ["dep:xz2"]
 bzip2 = ["dep:bzip2"]
+zstd = ["dep:zstd"]
 
 [dependencies]
 bzip2 = { version = "0.6", optional = true }
@@ -31,7 +32,7 @@ globset = "0.4"
 ignore = "0.4"
 indicatif = "0.18"
 infer = "0.19"
-lzma-rust2 = "0.18"
+lzma-rust2 = "0.27"
 rayon = "1.10"
 ruzstd = "0.9.1"
 serde = { version = "1", features = ["derive"] }
@@ -43,6 +44,7 @@ time = { version = "0.3", features = ["parsing", "formatting", "macros"] }
 xz2 = { version = "0.1", optional = true }
 sevenz-rust2 = "0.30"
 zip = "9.10"
+zstd = { version = "0.14", optional = true, default-features = false, features = ["zstdmt"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

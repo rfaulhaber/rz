@@ -1,4 +1,4 @@
-use std::io::{BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter, Write};
 
 use bzip2::Compression;
 use bzip2::write::BzEncoder;
@@ -9,6 +9,7 @@ use crate::filter;
 use crate::member_reader::BzReader;
 use crate::output::create_archive;
 use crate::progress::ArchiveFile;
+use crate::tar_encoder::{self, TarEncoder};
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
 
 // ── Compress ──────────────────────────────────────────────────────────────────
@@ -33,20 +34,27 @@ fn write_archive<W: std::io::Write>(
     writer: W,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
-    let compression = match opts.level {
+    let encoder = encoder(BufWriter::new(writer), opts.level)?;
+    tar_encoder::write_archive(inputs, encoder, opts)
+}
+
+/// Compress the data written to it into `writer`.
+pub(crate) fn encoder<'a, W: Write + 'a>(
+    writer: W,
+    level: Option<u32>,
+) -> Result<Box<dyn TarEncoder<W> + 'a>> {
+    let compression = match level {
         Some(l) => Compression::try_new(l)
-            .ok_or_else(|| std::io::Error::other("bzip2 compression level must be 1..=9"))?,
+            .ok_or_else(|| io::Error::other("bzip2 compression level must be 1..=9"))?,
         None => Compression::default(),
     };
-    let mut builder = tar::Builder::new(BzEncoder::new(BufWriter::new(writer), compression));
-    builder.follow_symlinks(opts.follow_symlinks);
-    filter::append_inputs(&mut builder, inputs, opts)?;
+    Ok(Box::new(BzEncoder::new(writer, compression)))
+}
 
-    // Explicit finalization: Builder → BzEncoder → BufWriter → writer
-    let buf = builder.into_inner()?.finish()?;
-    let mut writer = buf.into_inner().map_err(std::io::Error::from)?;
-    writer.flush()?;
-    Ok(())
+impl<W: Write> TarEncoder<W> for BzEncoder<W> {
+    fn finish(self: Box<Self>) -> io::Result<W> {
+        (*self).finish()
+    }
 }
 
 // ── Decompress ────────────────────────────────────────────────────────────────

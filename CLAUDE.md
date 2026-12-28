@@ -57,6 +57,10 @@ the whole archive. A terminal/empty stdin yields `Error::NoInput` instead of han
 - `src/output.rs` — `create_archive()` / `OutputFile`: every archive written to a path goes to a
   temporary file beside it and is renamed into place, keeping the old file's mode; `FileId` keeps
   the walk from archiving its own output
+- `src/tar_encoder.rs` — `TarEncoder` trait, which the `encoder()` function of each compressed tar module returns and both
+  creating and rewriting archives use; `BlockWriter`, which compresses blocks in parallel (gzip and zstd)
+- `src/parallel.rs` — `OrderedJobs`: runs jobs on the rayon pool with a limit on what is in memory, and returns the
+  results in order. Archives must not depend on the number of threads
 - `src/member_reader.rs` — `GzReader` / `BzReader`: multi-member gzip and bzip2 decoding
 - `src/progress.rs` — `ProgressReport` trait, `BarProgress`, `NoProgress`, `VerboseReport` decorator,
   `ArchiveFile` (reports how much of an archive has been read; open archives with it to extract or test)
@@ -76,6 +80,7 @@ Pure Rust implementations preferred. C-binding crates are behind optional featur
 
 - `xz2` feature → `xz2` crate (C bindings to liblzma)
 - `bzip2` feature → `bzip2` crate (C bindings to libbz2)
+- `zstd` feature → `zstd` crate (C bindings to libzstd, only used to compress; `zip` links it in any case)
 
 Default (pure Rust): `flate2` (gzip), `ruzstd` (zstd), `lzma-rust2` (xz)
 Archive crates: `tar`, `zip`, `sevenz-rust2`

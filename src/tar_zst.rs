@@ -1,24 +1,16 @@
-use std::io::{self, BufReader, BufWriter, Cursor, Read};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use rayon::iter::ParallelIterator;
-use rayon::slice::ParallelSlice;
 use ruzstd::encoding::CompressionLevel;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::filter;
 use crate::output::create_archive;
+#[cfg(feature = "zstd")]
+use crate::parallel;
 use crate::progress::{ArchiveFile, NoProgress, ProgressReport};
+use crate::tar_encoder::{self, BlockWriter, TarEncoder};
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
-
-/// Block size for parallel zstd compression (1 MiB).
-///
-/// **Memory note:** the parallel compress path buffers the entire uncompressed
-/// tar archive in RAM before splitting it into blocks.  For very large inputs
-/// (multi-GB), peak memory usage will be at least the uncompressed archive size.
-/// This is a deliberate trade-off: parallel block compression yields significant
-/// throughput gains at the cost of higher memory use.
-const PARALLEL_BLOCK_SIZE: usize = 1024 * 1024;
 
 // ── Compress ──────────────────────────────────────────────────────────────────
 
@@ -42,60 +34,67 @@ fn write_archive<W: std::io::Write>(
     writer: W,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
-    let level = resolve_zstd_level(opts.level)?;
-
-    // Buffer the tar archive in memory, then compress it in parallel blocks.
-    let mut builder = tar::Builder::new(Vec::new());
-    builder.follow_symlinks(opts.follow_symlinks);
-    filter::append_inputs(&mut builder, inputs, opts)?;
-    let tar_data = builder.into_inner()?;
-
-    let mut buf = BufWriter::new(writer);
-    parallel_zst_compress(&tar_data, &mut buf, level)?;
-    let mut writer = buf.into_inner().map_err(io::Error::from)?;
-    writer.flush()?;
-    Ok(())
+    let encoder = encoder(BufWriter::new(writer), opts.level)?;
+    tar_encoder::write_archive(inputs, encoder, opts)
 }
 
-/// Compress data in parallel zstd blocks.
-///
-/// Splits input into independently-compressed frames and writes them
-/// sequentially. Concatenated zstd frames are valid — decoders transparently
-/// join them.
-///
-/// The `ruzstd` encoder writes to its drain with `.unwrap()` internally, so we
-/// always compress into an in-memory buffer (writing to a `Vec` is infallible)
-/// and then write that buffer to `writer` ourselves — otherwise a write error
-/// on the real output (ENOSPC, a closed pipe) would panic instead of returning
-/// a clean `io::Error`.
-fn parallel_zst_compress<W: io::Write>(
-    data: &[u8],
-    writer: &mut W,
+/// Compress the data written to it into `writer`.
+pub(crate) fn encoder<'a, W: Write + 'a>(
+    writer: W,
+    level: Option<u32>,
+) -> Result<Box<dyn TarEncoder<W> + 'a>> {
+    match level {
+        Some(0) => Ok(block_encoder(writer, CompressionLevel::Uncompressed)),
+        #[cfg(feature = "zstd")]
+        level => c_encoder(writer, level.unwrap_or(3)),
+        #[cfg(not(feature = "zstd"))]
+        None => Ok(block_encoder(writer, CompressionLevel::Fastest)),
+        #[cfg(not(feature = "zstd"))]
+        Some(_) => Err(crate::error::Error::ZstdLevelUnsupported),
+    }
+}
+
+/// Write one frame for each block with `ruzstd`.
+fn block_encoder<'a, W: Write + 'a>(
+    writer: W,
     level: CompressionLevel,
-) -> io::Result<()> {
-    // For inputs at or below a single block, skip rayon dispatch entirely.
-    // Concatenated frames are fine, but a single frame with no intermediate
-    // Vec<Vec<u8>> and no thread-pool setup is strictly cheaper.
-    if data.len() <= PARALLEL_BLOCK_SIZE {
-        let mut buf = Vec::new();
-        ruzstd::encoding::compress(Cursor::new(data), &mut buf, level);
-        writer.write_all(&buf)?;
-        return Ok(());
-    }
+) -> Box<dyn TarEncoder<W> + 'a> {
+    Box::new(BlockWriter::new(writer, move |block| {
+        // `ruzstd` panics when its output cannot be written, so it must not
+        // write to anything but memory.
+        Ok(ruzstd::encoding::compress_to_vec(block, level))
+    }))
+}
 
-    let compressed: Vec<Vec<u8>> = data
-        .par_chunks(PARALLEL_BLOCK_SIZE)
-        .map(|chunk| {
-            let mut buf = Vec::with_capacity(chunk.len());
-            ruzstd::encoding::compress(Cursor::new(chunk), &mut buf, level);
-            buf
-        })
-        .collect();
+/// Write a single frame with the C library, which has threads of its own.
+///
+/// Levels end at 19, as they do for `zstd` without `--ultra`: those above need
+/// more memory for extraction than many decoders allow, `ruzstd` among them.
+#[cfg(feature = "zstd")]
+fn c_encoder<'a, W: Write + 'a>(writer: W, level: u32) -> Result<Box<dyn TarEncoder<W> + 'a>> {
+    let level = i32::try_from(level)
+        .ok()
+        .filter(|level| *level <= 19)
+        .ok_or_else(|| {
+            io::Error::other(format!("zstd compression level must be 0..=19 (got {level})"))
+        })?;
+    // Rough figures for the part of the data a thread works on, its result and
+    // the tables of the match finder.
+    let memory_per_thread = if level <= 9 { 64 << 20 } else { 256 << 20 };
 
-    for block in &compressed {
-        writer.write_all(block)?;
+    let mut encoder = zstd::stream::write::Encoder::new(writer, level)?;
+    encoder.include_checksum(true)?;
+    // Even a single worker thread splits the data the way several do, so the
+    // output stays the same.
+    encoder.multithread(parallel::threads_within_budget(memory_per_thread))?;
+    Ok(Box::new(encoder))
+}
+
+#[cfg(feature = "zstd")]
+impl<W: Write> TarEncoder<W> for zstd::stream::write::Encoder<'_, W> {
+    fn finish(self: Box<Self>) -> io::Result<W> {
+        (*self).finish()
     }
-    Ok(())
 }
 
 // ── Decompress ────────────────────────────────────────────────────────────────
@@ -211,19 +210,6 @@ pub fn info_from_reader<R: std::io::Read>(reader: R) -> Result<ArchiveInfo> {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-/// Map an optional user-supplied compression level to a `ruzstd` level.
-///
-/// The pure-Rust `ruzstd` encoder only supports `Uncompressed` and `Fastest`.
-/// Rather than silently ignoring the user's level, we accept `None` (default →
-/// Fastest) and `Some(0)` (→ Uncompressed) and reject everything else.
-fn resolve_zstd_level(level: Option<u32>) -> Result<CompressionLevel> {
-    match level {
-        None => Ok(CompressionLevel::Fastest),
-        Some(0) => Ok(CompressionLevel::Uncompressed),
-        Some(_) => Err(Error::ZstdLevelUnsupported),
-    }
-}
 
 /// Open a `.tar.zst` file and return a multi-frame zstd decoder.
 fn open_decoder<'a>(
@@ -358,39 +344,11 @@ impl<R: io::Read> io::Read for MultiFrameDecoder<R> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{self, Cursor, Read, Write};
+    use std::io::{self, Cursor, Read};
 
     use ruzstd::encoding::{CompressionLevel, compress};
 
-    use super::{MultiFrameDecoder, parallel_zst_compress};
-
-    /// A writer that fails every write — stands in for a full disk or a closed
-    /// pipe.  `ruzstd` writes to its drain with `.unwrap()`, so if we passed
-    /// this straight to it the compress would panic; the production code routes
-    /// ruzstd's output through an in-memory buffer so the error surfaces here.
-    struct FailingWriter;
-
-    impl Write for FailingWriter {
-        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
-        }
-    }
-
-    #[test]
-    fn single_frame_compress_propagates_write_error() {
-        // Small payload → single-frame path (the one that used to hand the real
-        // writer to ruzstd).  A write error must come back as Err, not a panic.
-        let data = b"payload".repeat(100);
-        let mut writer = FailingWriter;
-        let result = parallel_zst_compress(&data, &mut writer, CompressionLevel::Fastest);
-        assert!(
-            result.is_err(),
-            "write error must propagate as Err, not panic"
-        );
-    }
+    use super::MultiFrameDecoder;
 
     /// Compress `data` as a single zstd frame using the same encoder the
     /// production code uses for each parallel block.
@@ -412,7 +370,7 @@ mod tests {
 
     #[test]
     fn decodes_concatenated_frames() -> io::Result<()> {
-        // Simulate the output of `compress_parallel` — multiple independent
+        // The compressor writes one frame for each block: several independent
         // frames written back-to-back into a single stream.
         let a = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_vec();
         let b = b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_vec();

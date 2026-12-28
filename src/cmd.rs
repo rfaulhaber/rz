@@ -45,8 +45,8 @@ pub struct Cli {
     #[arg(short, long, global = true)]
     pub quiet: bool,
 
-    /// Worker thread count for parallel operations (gzip/zstd compression,
-    /// zip decompression). 0 = auto-detect (default).
+    /// Worker thread count for parallel operations (compression, and
+    /// extraction of zip archives). 0 = auto-detect (default).
     #[arg(long, value_name = "N", global = true)]
     pub threads: Option<usize>,
 }

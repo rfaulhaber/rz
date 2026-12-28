@@ -75,8 +75,8 @@ pub enum Error {
     SymlinkTargetTooLong { path: Utf8PathBuf, max: u64 },
 
     #[error(
-        "zstd: the pure-Rust encoder only accepts --level 0 (store, no \
-         compression); omit --level to use the default fast-compression mode"
+        "zstd: this build only has --level 0 (store) and the default level \
+         (rebuild with --features zstd for levels 1 to 19)"
     )]
     ZstdLevelUnsupported,
 

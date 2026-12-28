@@ -18,13 +18,14 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
 use camino::{Utf8Path, Utf8PathBuf};
-use globset::GlobSet;
 
 use crate::cmd::Format;
 use crate::error::{Error, Result};
 use crate::filter::{self, NamedPaths};
 use crate::output::{FileId, OutputFile};
-use crate::{CompressOpts, progress::NoProgress};
+use crate::tar_encoder::TarEncoder;
+use crate::zip::{ZipItem, ZipPacker};
+use crate::CompressOpts;
 
 /// `Append` always writes the new entry; `Update` only writes it when the
 /// filesystem mtime is strictly newer than the archive's existing copy
@@ -33,16 +34,6 @@ use crate::{CompressOpts, progress::NoProgress};
 pub enum AppendMode {
     Append,
     Update,
-}
-
-/// Default compression level when rewriting compressed-tar archives during
-/// append/update/remove and the user did not pass `-l`.  Mirrors the
-/// per-format defaults used elsewhere (gzip 6, bzip2 6).
-fn default_level_for(fmt: Format) -> Option<u32> {
-    match fmt {
-        Format::TarGz | Format::TarBz2 | Format::TarXz => Some(6),
-        _ => None,
-    }
 }
 
 /// Tar block size — every header and every padded data region is a multiple
@@ -370,8 +361,8 @@ fn open_tar_reader(archive: &Utf8Path, fmt: Format) -> Result<Box<dyn Read>> {
     match fmt {
         Format::Tar => Ok(Box::new(buf)),
         Format::TarGz => Ok(Box::new(crate::member_reader::GzReader::new(buf))),
-        // Must use the multi-frame decoder: `tar_zst::compress` emits one
-        // independent zstd frame per 1 MiB chunk, so a single-frame decoder
+        // Must use the multi-frame decoder: `tar_zst::encoder` writes one
+        // independent zstd frame per block, so a single-frame decoder
         // here would stop at the first frame and silently truncate the archive
         // during the read-rewrite.
         Format::TarZst => Ok(Box::new(crate::tar_zst::MultiFrameDecoder::new(buf)?)),
@@ -400,25 +391,18 @@ fn xz_read(buf: BufReader<fs_err::File>) -> Result<Box<dyn Read>> {
     Ok(Box::new(lzma_rust2::XzReader::new(buf, true)))
 }
 
-/// Wrap a `Write` in the appropriate compression encoder for `fmt`.
-///
-/// Returns a finalizer closure: callers must invoke it after the tar
-/// builder has finished so the encoder gets a chance to flush its trailer
-/// (gzip CRC, zstd checksum, etc.).
-fn tar_compressed_writer(
+/// Compress what is written to it into `writer`, in the way of `fmt`.
+fn tar_encoder<'a, W: Write + 'a>(
     fmt: Format,
-    writer: BufWriter<fs_err::File>,
+    writer: W,
     level: Option<u32>,
-) -> Result<Box<dyn EncoderHandle>> {
+) -> Result<Box<dyn TarEncoder<W> + 'a>> {
     match fmt {
-        Format::TarGz => Ok(Box::new(GzHandle::new(
-            writer,
-            crate::tar_gz::validate_level(level.unwrap_or(6))?,
-        ))),
-        Format::TarZst => Ok(Box::new(ZstHandle::new(writer, level)?)),
-        Format::TarXz => xz_writer(writer, level.unwrap_or(6)),
+        Format::TarGz => crate::tar_gz::encoder(writer, level),
+        Format::TarZst => crate::tar_zst::encoder(writer, level),
+        Format::TarXz => crate::tar_xz::encoder(writer, level),
         #[cfg(feature = "bzip2")]
-        Format::TarBz2 => Ok(Box::new(Bz2Handle::new(writer, level.unwrap_or(6))?)),
+        Format::TarBz2 => crate::tar_bz2::encoder(writer, level),
         #[cfg(not(feature = "bzip2"))]
         Format::TarBz2 => Err(Error::FormatFeatureDisabled {
             format: fmt.to_string(),
@@ -429,45 +413,6 @@ fn tar_compressed_writer(
             format: fmt.to_string(),
         }),
     }
-}
-
-#[cfg(feature = "xz2")]
-fn xz_writer(writer: BufWriter<fs_err::File>, level: u32) -> Result<Box<dyn EncoderHandle>> {
-    let level = crate::tar_xz::validate_level(level)?;
-    Ok(Box::new(XzHandle::new(writer, level)))
-}
-
-#[cfg(not(feature = "xz2"))]
-fn xz_writer(writer: BufWriter<fs_err::File>, level: u32) -> Result<Box<dyn EncoderHandle>> {
-    let level = crate::tar_xz::validate_level(level)?;
-    Ok(Box::new(LzmaRust2XzHandle::new(writer, level)?))
-}
-
-/// Trait for opaque encoder pipelines used by `tar_compressed_append`.  Each
-/// implementation owns a tar builder pointed at a buffered, compressed
-/// writer and exposes only the pieces the caller needs: a mutable reference
-/// to the builder for entry writes, and a `finish` that flushes everything
-/// down through the file.
-trait EncoderHandle {
-    /// Read-rewrite copy of every existing entry from `reader` into the
-    /// internal writer, then return so the caller can append new entries via
-    /// [`Self::append_inputs`].
-    ///
-    /// `keep` returns `true` when the entry should be carried over.  Kept
-    /// entry groups are copied byte-for-byte via [`crate::tar_raw`], so GNU
-    /// sparse maps, pax records, and long-name extensions survive verbatim.
-    fn copy_existing(
-        &mut self,
-        reader: &mut dyn Read,
-        keep: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<()>;
-    fn append_inputs(
-        &mut self,
-        inputs: &[Utf8PathBuf],
-        opts: &CompressOpts<'_>,
-        archive_idx: Option<&HashMap<String, u64>>,
-    ) -> Result<()>;
-    fn finish(self: Box<Self>) -> Result<()>;
 }
 
 /// Copy every entry group `keep` approves from `reader` straight into the
@@ -487,256 +432,6 @@ fn copy_raw_entries<W: Write>(
     crate::tar_raw::copy_entries(reader, builder.get_mut(), keep)
 }
 
-// Per-format encoder handles ---------------------------------------------------
-
-struct GzHandle {
-    builder: Option<tar::Builder<flate2::write::GzEncoder<BufWriter<fs_err::File>>>>,
-}
-
-impl GzHandle {
-    fn new(writer: BufWriter<fs_err::File>, level: u32) -> Self {
-        let enc = flate2::write::GzEncoder::new(writer, flate2::Compression::new(level));
-        Self {
-            builder: Some(tar::Builder::new(enc)),
-        }
-    }
-}
-
-impl EncoderHandle for GzHandle {
-    fn copy_existing(
-        &mut self,
-        reader: &mut dyn Read,
-        keep: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<()> {
-        let b = self.builder.as_mut().ok_or_else(builder_taken_err)?;
-        copy_raw_entries(b, reader, keep)
-    }
-    fn append_inputs(
-        &mut self,
-        inputs: &[Utf8PathBuf],
-        opts: &CompressOpts<'_>,
-        archive_idx: Option<&HashMap<String, u64>>,
-    ) -> Result<()> {
-        let b = self.builder.as_mut().ok_or_else(builder_taken_err)?;
-        b.follow_symlinks(opts.follow_symlinks);
-        append_inputs_with_index(b, inputs, opts, archive_idx)
-    }
-    fn finish(mut self: Box<Self>) -> Result<()> {
-        let b = self.builder.take().ok_or_else(builder_taken_err)?;
-        let enc = b.into_inner()?;
-        let mut buf = enc.finish()?;
-        buf.flush()?;
-        Ok(())
-    }
-}
-
-struct ZstHandle {
-    // ruzstd encoder writes via `compress(reader, writer, level)`, so it
-    // doesn't fit a "wrap a Write in an encoder" model directly.  Buffer
-    // the tar in memory and compress on finish — same memory characteristic
-    // as the regular tar.zst compress path.
-    tar_buf: Vec<u8>,
-    builder: Option<tar::Builder<Vec<u8>>>,
-    out: Option<BufWriter<fs_err::File>>,
-    level: ruzstd::encoding::CompressionLevel,
-}
-
-impl ZstHandle {
-    fn new(out: BufWriter<fs_err::File>, level: Option<u32>) -> Result<Self> {
-        let level = match level {
-            None => ruzstd::encoding::CompressionLevel::Fastest,
-            Some(0) => ruzstd::encoding::CompressionLevel::Uncompressed,
-            Some(_) => return Err(Error::ZstdLevelUnsupported),
-        };
-        let mut s = Self {
-            tar_buf: Vec::new(),
-            builder: None,
-            out: Some(out),
-            level,
-        };
-        // Builder borrows tar_buf, so we have to construct it after the
-        // struct exists.  Use a raw pointer dance via Option swap.
-        s.builder = Some(tar::Builder::new(std::mem::take(&mut s.tar_buf)));
-        Ok(s)
-    }
-}
-
-impl EncoderHandle for ZstHandle {
-    fn copy_existing(
-        &mut self,
-        reader: &mut dyn Read,
-        keep: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<()> {
-        let b = self.builder.as_mut().ok_or_else(builder_taken_err)?;
-        copy_raw_entries(b, reader, keep)
-    }
-    fn append_inputs(
-        &mut self,
-        inputs: &[Utf8PathBuf],
-        opts: &CompressOpts<'_>,
-        archive_idx: Option<&HashMap<String, u64>>,
-    ) -> Result<()> {
-        let b = self.builder.as_mut().ok_or_else(builder_taken_err)?;
-        b.follow_symlinks(opts.follow_symlinks);
-        append_inputs_with_index(b, inputs, opts, archive_idx)
-    }
-    fn finish(mut self: Box<Self>) -> Result<()> {
-        let b = self.builder.take().ok_or_else(builder_taken_err)?;
-        let tar_data = b.into_inner()?;
-        let mut out = self.out.take().ok_or_else(builder_taken_err)?;
-        // Compress into a buffer first: `ruzstd` writes to its drain with
-        // `.unwrap()`, so writing straight to `out` would panic on a real I/O
-        // error (ENOSPC etc.) instead of propagating it.  Writing to a `Vec` is
-        // infallible; the fallible write to the file happens here where `?` can
-        // catch it.
-        let mut compressed = Vec::new();
-        ruzstd::encoding::compress(std::io::Cursor::new(&tar_data), &mut compressed, self.level);
-        out.write_all(&compressed)?;
-        out.flush()?;
-        Ok(())
-    }
-}
-
-#[cfg(feature = "xz2")]
-struct XzHandle {
-    builder: Option<tar::Builder<xz2::write::XzEncoder<BufWriter<fs_err::File>>>>,
-}
-
-#[cfg(feature = "xz2")]
-impl XzHandle {
-    fn new(writer: BufWriter<fs_err::File>, level: u32) -> Self {
-        let enc = xz2::write::XzEncoder::new(writer, level);
-        Self {
-            builder: Some(tar::Builder::new(enc)),
-        }
-    }
-}
-
-#[cfg(feature = "xz2")]
-impl EncoderHandle for XzHandle {
-    fn copy_existing(
-        &mut self,
-        reader: &mut dyn Read,
-        keep: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<()> {
-        let b = self.builder.as_mut().ok_or_else(builder_taken_err)?;
-        copy_raw_entries(b, reader, keep)
-    }
-    fn append_inputs(
-        &mut self,
-        inputs: &[Utf8PathBuf],
-        opts: &CompressOpts<'_>,
-        archive_idx: Option<&HashMap<String, u64>>,
-    ) -> Result<()> {
-        let b = self.builder.as_mut().ok_or_else(builder_taken_err)?;
-        b.follow_symlinks(opts.follow_symlinks);
-        append_inputs_with_index(b, inputs, opts, archive_idx)
-    }
-    fn finish(mut self: Box<Self>) -> Result<()> {
-        let b = self.builder.take().ok_or_else(builder_taken_err)?;
-        let enc = b.into_inner()?;
-        let mut buf = enc.finish()?;
-        buf.flush()?;
-        Ok(())
-    }
-}
-
-#[cfg(not(feature = "xz2"))]
-struct LzmaRust2XzHandle {
-    builder: Option<tar::Builder<lzma_rust2::XzWriter<BufWriter<fs_err::File>>>>,
-}
-
-#[cfg(not(feature = "xz2"))]
-impl LzmaRust2XzHandle {
-    fn new(writer: BufWriter<fs_err::File>, level: u32) -> Result<Self> {
-        let enc = lzma_rust2::XzWriter::new(writer, lzma_rust2::XzOptions::with_preset(level))?;
-        Ok(Self {
-            builder: Some(tar::Builder::new(enc)),
-        })
-    }
-}
-
-#[cfg(not(feature = "xz2"))]
-impl EncoderHandle for LzmaRust2XzHandle {
-    fn copy_existing(
-        &mut self,
-        reader: &mut dyn Read,
-        keep: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<()> {
-        let b = self.builder.as_mut().ok_or_else(builder_taken_err)?;
-        copy_raw_entries(b, reader, keep)
-    }
-    fn append_inputs(
-        &mut self,
-        inputs: &[Utf8PathBuf],
-        opts: &CompressOpts<'_>,
-        archive_idx: Option<&HashMap<String, u64>>,
-    ) -> Result<()> {
-        let b = self.builder.as_mut().ok_or_else(builder_taken_err)?;
-        b.follow_symlinks(opts.follow_symlinks);
-        append_inputs_with_index(b, inputs, opts, archive_idx)
-    }
-    fn finish(mut self: Box<Self>) -> Result<()> {
-        let b = self.builder.take().ok_or_else(builder_taken_err)?;
-        let enc = b.into_inner()?;
-        let mut buf = enc.finish()?;
-        buf.flush()?;
-        Ok(())
-    }
-}
-
-#[cfg(feature = "bzip2")]
-struct Bz2Handle {
-    builder: Option<tar::Builder<bzip2::write::BzEncoder<BufWriter<fs_err::File>>>>,
-}
-
-#[cfg(feature = "bzip2")]
-impl Bz2Handle {
-    fn new(writer: BufWriter<fs_err::File>, level: u32) -> Result<Self> {
-        let compression = bzip2::Compression::try_new(level)
-            .ok_or_else(|| std::io::Error::other("bzip2 compression level must be 1..=9"))?;
-        let enc = bzip2::write::BzEncoder::new(writer, compression);
-        Ok(Self {
-            builder: Some(tar::Builder::new(enc)),
-        })
-    }
-}
-
-#[cfg(feature = "bzip2")]
-impl EncoderHandle for Bz2Handle {
-    fn copy_existing(
-        &mut self,
-        reader: &mut dyn Read,
-        keep: &mut dyn FnMut(&str) -> bool,
-    ) -> Result<()> {
-        let b = self.builder.as_mut().ok_or_else(builder_taken_err)?;
-        copy_raw_entries(b, reader, keep)
-    }
-    fn append_inputs(
-        &mut self,
-        inputs: &[Utf8PathBuf],
-        opts: &CompressOpts<'_>,
-        archive_idx: Option<&HashMap<String, u64>>,
-    ) -> Result<()> {
-        let b = self.builder.as_mut().ok_or_else(builder_taken_err)?;
-        b.follow_symlinks(opts.follow_symlinks);
-        append_inputs_with_index(b, inputs, opts, archive_idx)
-    }
-    fn finish(mut self: Box<Self>) -> Result<()> {
-        let b = self.builder.take().ok_or_else(builder_taken_err)?;
-        let enc = b.into_inner()?;
-        let mut buf = enc.finish()?;
-        buf.flush()?;
-        Ok(())
-    }
-}
-
-fn builder_taken_err() -> Error {
-    Error::Io(std::io::Error::other(
-        "tar builder already finalized — internal modify-pipeline error",
-    ))
-}
-
 fn tar_compressed_append(
     archive: &Utf8Path,
     fmt: Format,
@@ -744,8 +439,6 @@ fn tar_compressed_append(
     mode: AppendMode,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
-    let level = opts.level.or_else(|| default_level_for(fmt));
-
     // Update needs the archive's name→mtime index *before* the copy pass:
     // the keep closure below drops the stale copies of entries about to be
     // rewritten.  A keep-all copy used to leave both versions in the archive
@@ -790,14 +483,16 @@ fn tar_compressed_append(
     let out = OutputFile::create(archive)?;
     let mut opts = opts.clone();
     opts.skip_files.extend(out.id());
-    let mut handle = tar_compressed_writer(fmt, BufWriter::new(out.writer()?), level)?;
+    let encoder = tar_encoder(fmt, BufWriter::new(out.writer()?), opts.level)?;
+    let mut builder = tar::Builder::new(encoder);
 
     let mut reader = open_tar_reader(archive, fmt)?;
     let mut keep = |name: &str| !superseded.contains(&written_name(name));
-    handle.copy_existing(&mut reader, &mut keep)?;
+    copy_raw_entries(&mut builder, &mut reader, &mut keep)?;
 
-    handle.append_inputs(inputs, &opts, archive_idx.as_ref())?;
-    handle.finish()?;
+    builder.follow_symlinks(opts.follow_symlinks);
+    append_inputs_with_index(&mut builder, inputs, &opts, archive_idx.as_ref())?;
+    builder.into_inner()?.finish()?.flush()?;
     out.commit()
 }
 
@@ -824,21 +519,14 @@ fn tar_compressed_remove(
     paths: &NamedPaths,
     level: Option<u32>,
 ) -> Result<()> {
-    let level = level.or_else(|| default_level_for(fmt));
     let out = OutputFile::create(archive)?;
-    let mut handle = tar_compressed_writer(fmt, BufWriter::new(out.writer()?), level)?;
+    let encoder = tar_encoder(fmt, BufWriter::new(out.writer()?), level)?;
+    let mut builder = tar::Builder::new(encoder);
 
     let mut reader = open_tar_reader(archive, fmt)?;
     let mut keep = |name: &str| !paths.find(name);
-    handle.copy_existing(&mut reader, &mut keep)?;
-    let empty: &[Utf8PathBuf] = &[];
-    let opts = CompressOpts::new(level, GlobSet::empty());
-    let opts = CompressOpts {
-        progress: &NoProgress,
-        ..opts
-    };
-    handle.append_inputs(empty, &opts, None)?;
-    handle.finish()?;
+    copy_raw_entries(&mut builder, &mut reader, &mut keep)?;
+    builder.into_inner()?.finish()?.flush()?;
     paths.check()?;
     out.commit()
 }
@@ -872,46 +560,6 @@ fn zip_has_encrypted_entries(archive: &Utf8Path) -> Result<bool> {
     Ok(false)
 }
 
-/// An entry the append/update walk decided to write, resolved before the
-/// output is opened so the rewrite knows which archived names it supersedes.
-enum PlannedZipEntry {
-    File {
-        name: String,
-        fs_path: Utf8PathBuf,
-    },
-    /// Symlink stored as a symlink entry (compress-side semantics) rather
-    /// than being dereferenced into a regular file.
-    Symlink {
-        name: String,
-        fs_path: Utf8PathBuf,
-    },
-    Dir {
-        name: String,
-        fs_path: Utf8PathBuf,
-    },
-}
-
-impl PlannedZipEntry {
-    fn name(&self) -> &str {
-        match self {
-            Self::File { name, .. } | Self::Symlink { name, .. } | Self::Dir { name, .. } => name,
-        }
-    }
-}
-
-/// Plan a walked filesystem object as the right zip entry kind: a symlink
-/// entry when it is a symlink and links are not being followed, a regular
-/// file otherwise.
-fn plan_zip_file(name: String, fs_path: Utf8PathBuf, follow_symlinks: bool) -> Result<PlannedZipEntry> {
-    let is_symlink =
-        !follow_symlinks && fs_err::symlink_metadata(&fs_path)?.file_type().is_symlink();
-    Ok(if is_symlink {
-        PlannedZipEntry::Symlink { name, fs_path }
-    } else {
-        PlannedZipEntry::File { name, fs_path }
-    })
-}
-
 fn zip_append(
     archive: &Utf8Path,
     inputs: &[Utf8PathBuf],
@@ -937,7 +585,7 @@ fn zip_append(
     // rejects any name already there, which is exactly the case `update` hits.
     // Rewriting instead lets a planned entry supersede the archived copy —
     // Info-ZIP's behaviour — and keeps the original intact on failure.
-    zip_rewrite_with(archive, &planned, opts)
+    zip_rewrite_with(archive, planned, opts)
 }
 
 /// Resolve which filesystem entries an append/update would write, without
@@ -946,7 +594,7 @@ fn plan_zip_entries(
     inputs: &[Utf8PathBuf],
     opts: &CompressOpts<'_>,
     archive_idx: Option<&HashMap<String, u64>>,
-) -> Result<Vec<PlannedZipEntry>> {
+) -> Result<Vec<ZipItem>> {
     let mut planned = Vec::new();
     for input in inputs {
         let meta = filter::input_metadata(input, opts.follow_symlinks)?;
@@ -957,8 +605,7 @@ fn plan_zip_entries(
         if meta.is_dir() {
             if opts.no_recursion {
                 if should_add_zip_entry(&name, &meta, archive_idx) {
-                    let fs_path = input.clone();
-                    planned.push(PlannedZipEntry::Dir { name, fs_path });
+                    planned.push(ZipItem::new(name, input.clone(), meta));
                 }
                 continue;
             }
@@ -967,28 +614,17 @@ fn plan_zip_entries(
                 if !should_add_zip_entry(&entry.archive_name, &meta, archive_idx) {
                     return Ok(());
                 }
-                if entry.is_dir {
-                    planned.push(PlannedZipEntry::Dir {
-                        name: entry.archive_name,
-                        fs_path: entry.fs_path,
-                    });
-                    return Ok(());
-                }
                 if filter::skip_unarchivable_special(&meta, &entry.archive_name) {
                     return Ok(());
                 }
-                planned.push(plan_zip_file(
-                    entry.archive_name,
-                    entry.fs_path,
-                    opts.follow_symlinks,
-                )?);
+                planned.push(ZipItem::new(entry.archive_name, entry.fs_path, meta));
                 Ok(())
             })?;
         } else if should_add_zip_entry(&name, &meta, archive_idx) {
             if filter::skip_unarchivable_special(&meta, &name) {
                 continue;
             }
-            planned.push(plan_zip_file(name, input.clone(), opts.follow_symlinks)?);
+            planned.push(ZipItem::new(name, input.clone(), meta));
         }
     }
     Ok(planned)
@@ -998,10 +634,10 @@ fn plan_zip_entries(
 /// the planned entries.
 fn zip_rewrite_with(
     archive: &Utf8Path,
-    planned: &[PlannedZipEntry],
+    planned: Vec<ZipItem>,
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
-    let superseded: HashSet<&str> = planned.iter().map(PlannedZipEntry::name).collect();
+    let superseded: HashSet<&str> = planned.iter().map(|item| item.name.as_str()).collect();
 
     let in_file = fs_err::File::open(archive)?;
     let mut src = zip::ZipArchive::new(in_file)?;
@@ -1017,33 +653,11 @@ fn zip_rewrite_with(
         dst.raw_copy_file(src.by_index_raw(i)?)?;
     }
 
-    let (method, level) = crate::zip::compression_settings(opts.level);
-    let options = zip::write::SimpleFileOptions::default()
-        .compression_method(method)
-        .compression_level(level);
-
-    for entry in planned {
-        match entry {
-            PlannedZipEntry::Dir { name, fs_path } => {
-                let meta = filter::input_metadata(fs_path, opts.follow_symlinks)?;
-                let options = crate::zip::with_file_metadata(options, &meta)?;
-                dst.add_directory(format!("{name}/"), options)?;
-            }
-            PlannedZipEntry::Symlink { name, fs_path } => {
-                crate::zip::write_symlink_entry(&mut dst, fs_path, name, options, opts)?;
-            }
-            PlannedZipEntry::File { name, fs_path } => {
-                let meta = filter::input_metadata(fs_path, opts.follow_symlinks)?;
-                dst.start_file(name, crate::zip::with_file_metadata(options, &meta)?)?;
-                let mut f = fs_err::File::open(fs_path)?;
-                let size = std::io::copy(&mut f, &mut dst)?;
-                opts.progress.set_entry(name);
-                opts.progress.inc(size);
-            }
-        }
+    let mut packer = ZipPacker::new(dst, opts);
+    for item in planned {
+        packer.add(item)?;
     }
-
-    dst.finish()?;
+    packer.finish()?.finish()?;
     out.commit()
 }
 

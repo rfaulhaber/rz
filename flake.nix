@@ -66,7 +66,7 @@
               nativeCheckInputs = testTools;
               env.RZ_REQUIRE_TOOLS = "1";
             };
-          features = ["xz2" "bzip2"];
+          features = ["xz2" "bzip2" "zstd"];
           combinations = list:
             if list == []
             then [[]]

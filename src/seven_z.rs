@@ -1,12 +1,18 @@
 use std::cell::RefCell;
+use std::io;
+use std::sync::Arc;
 
 use camino::{Utf8Path, Utf8PathBuf};
 use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
-use sevenz_rust2::{ArchiveEntry, ArchiveReader, EncoderConfiguration, EncoderMethod, Password};
+use sevenz_rust2::{
+    ArchiveEntry, ArchiveReader, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password,
+    PreparedBlock, SourceReader, prepare_block,
+};
 
 use crate::error::{Error, Result};
-use crate::progress::ArchiveFile;
-use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
+use crate::parallel::{self, OrderedJobs};
+use crate::progress::{ArchiveFile, ProgressReport};
+use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry, filter};
 
 // ── Compress ──────────────────────────────────────────────────────────────────
 
@@ -19,59 +25,272 @@ fn write_archive(
     inputs: &[Utf8PathBuf],
     opts: &CompressOpts<'_>,
 ) -> Result<()> {
-    let mut writer = sevenz_rust2::ArchiveWriter::new(file.into_parts().0)?;
+    let writer = ArchiveWriter::new(file.into_parts().0)?;
+    let mut packer = SevenZPacker::new(writer, opts);
 
-    // Resolve the compression method from the requested level: 0 (or `--store`,
-    // which main.rs maps to level 0) selects COPY (no compression); 1..=9 map to
-    // LZMA2 presets (higher values are clamped to 9 by lzma-rust2); None keeps
-    // sevenz-rust2's default LZMA2.
-    let comp_cfg: Option<EncoderConfiguration> = match opts.level {
-        Some(0) => Some(EncoderConfiguration::new(EncoderMethod::COPY)),
-        Some(level) => Some(Lzma2Options::from_level(level).into()),
-        None => None,
-    };
-
-    // The method vec mirrors the 7z encoder pipeline: each element wraps the
-    // output of the previous one, so AES at index 0 is the OUTERMOST layer in
-    // the archive (the first thing a reader must peel off), wrapping the
-    // compression method beneath it.
-    if let Some(pwd) = &opts.password {
-        let aes_cfg: EncoderConfiguration =
-            AesEncoderOptions::new(Password::from(pwd.as_str())).into();
-        let comp_cfg = comp_cfg.unwrap_or_else(|| EncoderConfiguration::new(EncoderMethod::LZMA2));
-        writer.set_content_methods(vec![aes_cfg, comp_cfg]);
-    } else if let Some(comp_cfg) = comp_cfg {
-        writer.set_content_methods(vec![comp_cfg]);
-    }
-
-    // Explicit walk via filter::walk_dir — the same traversal and naming tar
-    // and zip use (`<input-name>/<relative>` for directory inputs), replacing
-    // sevenz-rust2's own `push_source_path` walk, which stripped the input
-    // directory's name (rz-made 7z archives tar-bombed on extraction and
-    // equal-named children of multiple inputs silently collided), never
-    // surfaced symlinks, and ignored `follow_symlinks` entirely.  Excludes
-    // now match archive-relative names, also like tar and zip.
+    // `walk_dir` is the traversal and naming that tar and zip use.  The crate's
+    // own `push_source_path` leaves out the name of the input directory and
+    // knows nothing about symlinks.
     for input in inputs {
-        let meta = crate::filter::input_metadata(input, opts.follow_symlinks)?;
-        let name = crate::filter::input_base_name(input)?;
-        if crate::filter::matches(&opts.excludes, &name) {
+        let meta = filter::input_metadata(input, opts.follow_symlinks)?;
+        let name = filter::input_base_name(input)?;
+        if filter::matches(&opts.excludes, &name) {
             continue;
         }
-        let link_meta = fs_err::symlink_metadata(input)?;
-        if !opts.follow_symlinks && link_meta.file_type().is_symlink() {
-            push_symlink_entry(&mut writer, input, &name, &link_meta, opts)?;
-        } else if meta.is_dir() {
-            if opts.no_recursion {
-                push_dir_entry(&mut writer, input, &name, &meta)?;
-            } else {
-                push_dir_walked(&mut writer, input, &name, opts)?;
-            }
-        } else if !crate::filter::skip_unarchivable_special(&meta, &name) {
-            push_file_entry(&mut writer, input, &name, &meta, opts)?;
+        if meta.is_dir() && !opts.no_recursion {
+            filter::walk_dir(input, &name, opts, &mut |entry| {
+                let meta = filter::input_metadata(&entry.fs_path, opts.follow_symlinks)?;
+                if filter::skip_unarchivable_special(&meta, &entry.archive_name) {
+                    return Ok(());
+                }
+                packer.add(Item::new(&entry.archive_name, &entry.fs_path, &meta)?)
+            })?;
+        } else if !filter::skip_unarchivable_special(&meta, &name) {
+            packer.add(Item::new(&name, input, &meta)?)?;
         }
     }
-    writer.finish()?;
-    Ok(())
+    packer.finish()
+}
+
+/// The methods of a block, outermost first: a reader has to decrypt before it can
+/// decompress.
+fn content_methods(
+    compression: EncoderConfiguration,
+    password: Option<&str>,
+) -> Vec<EncoderConfiguration> {
+    let encryption =
+        password.map(|password| AesEncoderOptions::new(Password::from(password)).into());
+    encryption.into_iter().chain([compression]).collect()
+}
+
+/// An entry together with where its data comes from.
+struct Item {
+    entry: ArchiveEntry,
+    data: ItemData,
+    size: u64,
+}
+
+/// Opens files only when they are read, because a block can have more of them
+/// than a process may have open.
+enum ItemData {
+    Unopened(Utf8PathBuf),
+    Open(fs_err::File),
+    Bytes(io::Cursor<Vec<u8>>),
+    End,
+}
+
+impl io::Read for ItemData {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Self::Unopened(path) = self {
+            *self = Self::Open(fs_err::File::open(&*path)?);
+        }
+        let n = match self {
+            Self::Open(file) => file.read(buf)?,
+            Self::Bytes(bytes) => bytes.read(buf)?,
+            Self::Unopened(_) | Self::End => 0,
+        };
+        if n == 0 && !buf.is_empty() {
+            *self = Self::End;
+        }
+        Ok(n)
+    }
+}
+
+impl Item {
+    /// `meta` comes from [`filter::input_metadata`], so it describes a symlink
+    /// only if the link itself is to be stored.
+    fn new(name: &str, fs_path: &Utf8Path, meta: &std::fs::Metadata) -> Result<Self> {
+        let (mut entry, data, size) = if meta.is_dir() {
+            let entry = ArchiveEntry::from_path(fs_path.as_std_path(), name.to_owned());
+            (entry, ItemData::End, 0)
+        } else if meta.is_symlink() {
+            let (entry, target) = symlink_entry(fs_path, name, meta)?;
+            let size = target.len() as u64;
+            (entry, ItemData::Bytes(io::Cursor::new(target)), size)
+        } else {
+            let mut entry = ArchiveEntry::from_path(fs_path.as_std_path(), name.to_owned());
+            let mut data = ItemData::Unopened(fs_path.to_owned());
+            if meta.len() == 0 {
+                // Empty files belong to no block, but some special filesystems
+                // report a size of 0 for files that do have contents.
+                let content = fs_err::read(fs_path)?;
+                entry.has_stream = !content.is_empty();
+                data = ItemData::Bytes(io::Cursor::new(content));
+            }
+            (entry, data, meta.len())
+        };
+        // Reading a file changes its access time, so archives of the same files
+        // would differ.
+        entry.has_access_date = false;
+        apply_unix_attributes(&mut entry, meta);
+        Ok(Self { entry, data, size })
+    }
+}
+
+/// Compresses files in blocks, several at a time, and adds them to the archive in
+/// order.
+struct SevenZPacker<'a> {
+    writer: ArchiveWriter<std::fs::File>,
+    /// `None` if the files are only stored, each in a block of its own.
+    solid: Option<SolidBlocks>,
+    progress: &'a dyn ProgressReport,
+}
+
+struct SolidBlocks {
+    methods: Arc<Vec<EncoderConfiguration>>,
+    size: u64,
+    next: Vec<Item>,
+    next_size: u64,
+    jobs: OrderedJobs<Result<PackedBlock>>,
+}
+
+struct PackedBlock {
+    /// `None` if no entry has data.
+    block: Option<PreparedBlock>,
+    /// The entries, if there is no block that holds them.
+    entries: Vec<ArchiveEntry>,
+    /// Names and sizes, for the progress report.
+    written: Vec<(String, u64)>,
+}
+
+fn pack_block(items: Vec<Item>, methods: Arc<Vec<EncoderConfiguration>>) -> Result<PackedBlock> {
+    let written = items
+        .iter()
+        .filter(|item| !item.entry.is_directory)
+        .map(|item| (item.entry.name.clone(), item.size))
+        .collect();
+    let (entries, readers): (Vec<_>, Vec<_>) = items
+        .into_iter()
+        .map(|item| (item.entry, SourceReader::new(item.data)))
+        .unzip();
+
+    if entries.iter().any(|entry| entry.has_stream) {
+        let block = prepare_block(methods, entries, readers).map_err(|e| match e {
+            // The message of the crate lists every file in the block, whereas
+            // the error itself names the one that failed.
+            sevenz_rust2::Error::Io(e, _) => Error::Io(e),
+            e => e.into(),
+        })?;
+        Ok(PackedBlock {
+            block: Some(block),
+            entries: Vec::new(),
+            written,
+        })
+    } else {
+        Ok(PackedBlock {
+            block: None,
+            entries,
+            written,
+        })
+    }
+}
+
+impl<'a> SevenZPacker<'a> {
+    fn new(mut writer: ArchiveWriter<std::fs::File>, opts: &CompressOpts<'a>) -> Self {
+        let password = opts.password.as_deref();
+        let level = opts.level.unwrap_or(6);
+        let solid = if level == 0 {
+            let copy = EncoderConfiguration::new(EncoderMethod::COPY);
+            writer.set_content_methods(content_methods(copy, password));
+            None
+        } else {
+            let size = parallel::lzma_block_size(level).get();
+            let threads = parallel::lzma_threads(level);
+            // For the files that the writer compresses by itself.  A single
+            // thread would not split them the way several do.
+            let options = Lzma2Options::from_level_mt(level, threads.max(2), size);
+            writer.set_content_methods(content_methods(options.into(), password));
+            let options = Lzma2Options::from_level(level);
+            Some(SolidBlocks {
+                methods: Arc::new(content_methods(options.into(), password)),
+                size,
+                next: Vec::new(),
+                next_size: 0,
+                jobs: OrderedJobs::new(threads.into()),
+            })
+        };
+        Self {
+            writer,
+            solid,
+            progress: opts.progress,
+        }
+    }
+
+    fn add(&mut self, item: Item) -> Result<()> {
+        match &mut self.solid {
+            Some(solid) if item.size <= solid.size => {
+                solid.next_size += item.size;
+                solid.next.push(item);
+                if solid.next_size >= solid.size {
+                    self.start_block()?;
+                }
+                Ok(())
+            }
+            // The compressed data of a large file might not fit in memory.  It
+            // is written while the file is read, by several threads.
+            _ => {
+                self.start_block()?;
+                while self.write_next()? {}
+                self.write_directly(item)
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<()> {
+        self.start_block()?;
+        while self.write_next()? {}
+        self.writer.finish()?;
+        Ok(())
+    }
+
+    fn write_directly(&mut self, item: Item) -> Result<()> {
+        let is_directory = item.entry.is_directory;
+        let name = item.entry.name.clone();
+        let data = item.entry.has_stream.then_some(item.data);
+        self.writer.push_archive_entry(item.entry, data)?;
+        if !is_directory {
+            self.progress.set_entry(&name);
+            self.progress.inc(item.size);
+        }
+        Ok(())
+    }
+
+    fn start_block(&mut self) -> Result<()> {
+        while self.solid.as_ref().is_some_and(|solid| !solid.jobs.has_room(1)) {
+            self.write_next()?;
+        }
+        if let Some(solid) = &mut self.solid
+            && !solid.next.is_empty()
+        {
+            solid.next_size = 0;
+            let items = std::mem::take(&mut solid.next);
+            let methods = Arc::clone(&solid.methods);
+            solid.jobs.start(1, move || pack_block(items, methods));
+        }
+        Ok(())
+    }
+
+    /// Add the block of the oldest job.  Returns whether there was one.
+    fn write_next(&mut self) -> Result<bool> {
+        let Some(solid) = &mut self.solid else {
+            return Ok(false);
+        };
+        let Some(packed) = solid.jobs.next()? else {
+            return Ok(false);
+        };
+        let packed = packed?;
+        if let Some(block) = packed.block {
+            self.writer.push_prepared_block(block)?;
+        }
+        for entry in packed.entries {
+            self.writer.push_archive_entry::<ItemData>(entry, None)?;
+        }
+        for (name, size) in packed.written {
+            self.progress.set_entry(&name);
+            self.progress.inc(size);
+        }
+        Ok(true)
+    }
 }
 
 // ── p7zip Unix attribute encoding ────────────────────────────────────────────
@@ -122,89 +341,29 @@ fn entry_unix_mode(entry: &ArchiveEntry) -> Option<u32> {
         .then_some((entry.windows_attributes >> 16) & 0xFFFF)
 }
 
-// ── Compress-side entry writers ──────────────────────────────────────────────
-
-fn push_dir_walked(
-    writer: &mut sevenz_rust2::ArchiveWriter<std::fs::File>,
-    dir: &Utf8Path,
-    prefix: &str,
-    opts: &CompressOpts<'_>,
-) -> Result<()> {
-    crate::filter::walk_dir(dir, prefix, opts, &mut |entry| {
-        let link_meta = fs_err::symlink_metadata(&entry.fs_path)?;
-        if !opts.follow_symlinks && link_meta.file_type().is_symlink() {
-            push_symlink_entry(writer, &entry.fs_path, &entry.archive_name, &link_meta, opts)
-        } else if entry.is_dir {
-            let meta = crate::filter::input_metadata(&entry.fs_path, opts.follow_symlinks)?;
-            push_dir_entry(writer, &entry.fs_path, &entry.archive_name, &meta)
-        } else {
-            let meta = crate::filter::input_metadata(&entry.fs_path, opts.follow_symlinks)?;
-            if crate::filter::skip_unarchivable_special(&meta, &entry.archive_name) {
-                return Ok(());
-            }
-            push_file_entry(writer, &entry.fs_path, &entry.archive_name, &meta, opts)
-        }
-    })
-}
-
-fn push_file_entry(
-    writer: &mut sevenz_rust2::ArchiveWriter<std::fs::File>,
-    fs_path: &Utf8Path,
-    archive_name: &str,
-    meta: &std::fs::Metadata,
-    opts: &CompressOpts<'_>,
-) -> Result<()> {
-    let mut entry = ArchiveEntry::from_path(fs_path.as_std_path(), archive_name.to_owned());
-    apply_unix_attributes(&mut entry, meta);
-    let file = fs_err::File::open(fs_path)?;
-    writer.push_archive_entry(entry, Some(file))?;
-    opts.progress.set_entry(archive_name);
-    opts.progress.inc(meta.len());
-    Ok(())
-}
-
-fn push_dir_entry(
-    writer: &mut sevenz_rust2::ArchiveWriter<std::fs::File>,
-    fs_path: &Utf8Path,
-    archive_name: &str,
-    meta: &std::fs::Metadata,
-) -> Result<()> {
-    let mut entry = ArchiveEntry::from_path(fs_path.as_std_path(), archive_name.to_owned());
-    apply_unix_attributes(&mut entry, meta);
-    writer.push_archive_entry::<std::fs::File>(entry, None)?;
-    Ok(())
-}
-
 /// Store a symlink the way p7zip does: a regular-looking entry whose content
 /// is the raw target path and whose attribute word carries `S_IFLNK` in the
 /// mode bits.  Built by hand rather than via `from_path`, which follows the
 /// link (and fails to stat a dangling one).
-fn push_symlink_entry(
-    writer: &mut sevenz_rust2::ArchiveWriter<std::fs::File>,
+fn symlink_entry(
     fs_path: &Utf8Path,
-    archive_name: &str,
-    link_meta: &std::fs::Metadata,
-    opts: &CompressOpts<'_>,
-) -> Result<()> {
+    name: &str,
+    meta: &std::fs::Metadata,
+) -> Result<(ArchiveEntry, Vec<u8>)> {
     let target = fs_err::read_link(fs_path)?;
-    let target_str = target
+    let target = target
         .to_str()
         .ok_or_else(|| Error::InvalidUtf8Path(target.display().to_string()))?
         .to_owned();
 
-    let mut entry = ArchiveEntry::new_file(archive_name);
-    if let Ok(modified) = link_meta.modified()
+    let mut entry = ArchiveEntry::new_file(name);
+    if let Ok(modified) = meta.modified()
         && let Ok(date) = sevenz_rust2::NtTime::try_from(modified)
     {
         entry.last_modified_date = date;
         entry.has_last_modified_date = u64::from(date) > 0;
     }
-    apply_unix_attributes(&mut entry, link_meta);
-    let len = target_str.len() as u64;
-    writer.push_archive_entry(entry, Some(std::io::Cursor::new(target_str.into_bytes())))?;
-    opts.progress.set_entry(archive_name);
-    opts.progress.inc(len);
-    Ok(())
+    Ok((entry, target.into_bytes()))
 }
 
 // ── Decompress ────────────────────────────────────────────────────────────────
@@ -553,4 +712,34 @@ pub fn info(input: &Utf8Path, password: Option<&str>) -> Result<ArchiveInfo> {
             .fold(0u64, |acc, f| acc.saturating_add(f.size)),
         compressed_size,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use sevenz_rust2::encoder_options::Lzma2Options;
+    use sevenz_rust2::{ArchiveEntry, EncoderConfiguration};
+
+    use super::{Item, ItemData, pack_block};
+
+    #[test]
+    fn an_unreadable_file_is_named_without_the_rest_of_its_block() {
+        let item = |name: &str, data| Item {
+            entry: ArchiveEntry::new_file(name),
+            data,
+            size: 1,
+        };
+        let items = vec![
+            item("fine", ItemData::Bytes(std::io::Cursor::new(vec![1]))),
+            item("gone", ItemData::Unopened("/nonexistent/gone".into())),
+        ];
+        let methods: Vec<EncoderConfiguration> = vec![Lzma2Options::from_level(1).into()];
+        let message = match pack_block(items, Arc::new(methods)) {
+            Ok(_) => "no error".to_owned(),
+            Err(e) => e.to_string(),
+        };
+        assert!(message.contains("/nonexistent/gone"), "{message}");
+        assert!(!message.contains("fine"), "{message}");
+    }
 }

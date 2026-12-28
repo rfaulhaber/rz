@@ -10,7 +10,7 @@ more remembering whether it's `tar xzf`, `unzip`, or `7z x`.
 |-----------|-----------------------|------------------|-------------------|
 | tar       | `.tar`                | none             | `tar`             |
 | tar+gzip  | `.tar.gz`, `.tgz`     | gzip             | `flate2`          |
-| tar+zstd  | `.tar.zst`, `.tzst`   | Zstandard        | `ruzstd`          |
+| tar+zstd  | `.tar.zst`, `.tzst`   | Zstandard        | `ruzstd` / `zstd` |
 | tar+xz    | `.tar.xz`, `.txz`     | LZMA2            | `lzma-rust2` / `xz2` |
 | tar+bzip2 | `.tar.bz2`, `.tbz2`   | bzip2            | `bzip2` (opt-in)  |
 | zip       | `.zip`                | Deflate          | `zip`             |
@@ -29,10 +29,10 @@ cargo install --path .
 
 ### With optional C-backed codecs
 
-By default, the tar formats use compression libraries written in Rust. Building still needs a C compiler, because the zip library includes the C zstd library. For faster xz, and for tar.bz2 support, enable the C libraries:
+By default, the tar formats use compression libraries written in Rust. Building still needs a C compiler, because the zip library includes the C zstd library. For faster xz, smaller tar.zst archives, and tar.bz2 support, enable the C libraries:
 
 ```sh
-cargo install --path . --features xz2,bzip2
+cargo install --path . --features xz2,bzip2,zstd
 ```
 
 ### Nix
@@ -40,7 +40,7 @@ cargo install --path . --features xz2,bzip2
 ```sh
 nix build              # default
 nix build .#with-xz2   # with C-backed xz
-nix build .#with-xz2-bzip2
+nix build .#with-xz2-bzip2-zstd
 ```
 
 Or run directly:
@@ -297,15 +297,15 @@ error message.
 |----------|----------------------------------------------------|
 | `xz2`   | Use C-backed liblzma for xz (typically faster)     |
 | `bzip2` | Enable tar.bz2 support via C-backed libbz2         |
+| `zstd`  | Write tar.zst with the C zstd library, which compresses much better and has levels 1 to 19 (default 3) |
 
-Without these features, xz uses the pure-Rust `lzma-rust2` crate, which
-streams in both directions; bzip2 is unavailable.
+Without these features, xz uses the pure-Rust `lzma-rust2` crate, zstd uses the pure-Rust `ruzstd` crate, and bzip2 is unavailable. The `zstd` feature adds no dependency, because the zip library already includes the C zstd library.
 
 ## Known limitations
 
-- **tar.zst compression level**: The `ruzstd` encoder has a single compression level (`Fastest`, roughly zstd level 1), which is used when `--level` is omitted. `--level 0` stores the data uncompressed, and any other level is an error.
-- **tar.gz and tar.zst memory usage**: The entire tar archive is held in memory before it is compressed. For large archives this can use significant RAM.
-- **7z format**: Does not support `--strip-components`.
+- **tar.zst compression level**: Without the `zstd` feature there is a single compression level, roughly zstd level 1, which is used when `--level` is omitted. `--level 0` stores the data uncompressed, and any other level is an error.
+- **Memory used by tar.xz and 7z**: Each thread needs about 140 MB at the default level and more at higher ones. `rz` uses fewer threads when they would need more than 2 GiB together, and `--threads N` lowers the number further.
+- **7z format**: Does not support `--strip-components`. Files are compressed together in blocks of 24 MB at the default level, so extracting a single file means decompressing the block up to that file.
 - **Stdin/stdout streaming**: Only tar-based formats support `-` for
   stdin/stdout. ZIP and 7z require seekable I/O and will error.
 - **Symlinks**: Symlinks are stored as links by default; pass `-H` / `--follow-symlinks` to archive the target's content instead. A link that leads back to a directory containing it is then skipped with a warning. On Unix, extraction recreates them, but rejects any link whose target is absolute or outside the output directory. On other platforms, links in zip and 7z archives are extracted as text files containing the target path.
