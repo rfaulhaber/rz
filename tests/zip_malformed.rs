@@ -7,6 +7,8 @@
 //! `handle_alloc_error`, which aborts the process rather than unwinding: the
 //! crate's own no-panic lints give no protection at all.
 
+#![cfg(unix)]
+
 mod helpers;
 
 use camino::Utf8Path;
@@ -108,7 +110,6 @@ fn force_opts() -> DecompressOpts<'static> {
 /// A symlink entry declaring ~72 PB with six bytes behind it must extract
 /// normally.  Before the fix this aborted the process outright (SIGABRT), which
 /// no test could have caught as a failure — the whole test binary went down.
-#[cfg(unix)]
 #[test]
 fn zip64_symlink_lying_about_its_size_does_not_abort() -> TestResult {
     let (_guard, tmp) = temp_utf8_dir()?;
@@ -131,7 +132,6 @@ fn zip64_symlink_lying_about_its_size_does_not_abort() -> TestResult {
 }
 
 /// A target longer than any real path is refused rather than read in full.
-#[cfg(unix)]
 #[test]
 fn oversized_symlink_target_is_rejected() -> TestResult {
     let (_guard, tmp) = temp_utf8_dir()?;

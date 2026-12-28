@@ -71,6 +71,7 @@ fn dry_run_escapes_esc_bytes() -> TestResult {
     Ok(())
 }
 
+#[cfg(unix)] // Windows has no such file names
 #[test]
 fn verbose_extraction_escapes_esc_bytes() -> TestResult {
     let (_guard, tmp) = temp_dir()?;
@@ -110,6 +111,7 @@ fn json_output_is_untouched_and_safe() -> TestResult {
 /// Error messages embed entry names too (FileExists, PathTraversal, unpack
 /// errors); a hostile name must not put raw control bytes on stderr through
 /// that path either.
+#[cfg(unix)] // Windows has no such file names
 #[test]
 fn error_messages_escape_control_bytes() -> TestResult {
     let (_guard, tmp) = temp_dir()?;

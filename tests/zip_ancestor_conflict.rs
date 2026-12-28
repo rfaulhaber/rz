@@ -51,8 +51,10 @@ fn repeated_runs(
 ) -> Result<Vec<RunOutcome>, Box<dyn std::error::Error>> {
     let mut results = Vec::new();
     for i in 0..runs {
-        let out_dir = tmp.join(format!("out{i}"));
+        // Relative, because messages escape the `\` in Windows paths.
+        let out_dir = Utf8PathBuf::from(format!("out{i}"));
         let out = Command::new(rz_bin())
+            .current_dir(tmp)
             .args([
                 "--threads",
                 "8",
@@ -162,8 +164,10 @@ fn dir_vs_file_same_destination_is_deterministic() -> TestResult {
 
     let mut outcomes: Vec<(Option<i32>, String, Vec<String>)> = Vec::new();
     for i in 0..12 {
-        let out_dir = tmp.join(format!("dvf{i}"));
+        // Relative, because messages escape the `\` in Windows paths.
+        let out_dir = Utf8PathBuf::from(format!("dvf{i}"));
         let out = Command::new(rz_bin())
+            .current_dir(&tmp)
             .args([
                 "--threads",
                 "8",
@@ -175,7 +179,7 @@ fn dir_vs_file_same_destination_is_deterministic() -> TestResult {
             .output()?;
         let stderr =
             String::from_utf8_lossy(&out.stderr).replace(out_dir.as_str(), "<out>");
-        let mut on_disk: Vec<String> = walkdir_paths(&out_dir)?;
+        let mut on_disk: Vec<String> = walkdir_paths(&tmp.join(&out_dir))?;
         on_disk.sort();
         outcomes.push((out.status.code(), stderr, on_disk));
     }

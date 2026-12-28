@@ -15,6 +15,7 @@
 
 mod helpers;
 
+#[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::process::Command;
 
@@ -118,6 +119,7 @@ fn exclude_pattern_with_slash_matches_the_same_entries_with_and_without_the_flag
 /// Symlinks are stored as symlink entries (never followed, never dropped) by
 /// both walks, and a dangling symlink is archivable rather than failing the
 /// compress — matching how the tar and zip backends treat the same tree.
+#[cfg(unix)]
 #[test]
 fn symlinks_match_the_non_flag_walk_and_a_dangling_symlink_does_not_fail_compress() -> TestResult {
     let (_guard, tmp) = temp_utf8_dir()?;

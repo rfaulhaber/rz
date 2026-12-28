@@ -20,10 +20,19 @@ jobs:
       matrix:
         include:
           - name: default
+            os: ubuntu-latest
             features: ""
           - name: all features
+            os: ubuntu-latest
             features: --all-features
-    runs-on: ubuntu-latest
+          # With the default features, like the released binaries.
+          - name: macOS
+            os: macos-latest
+            features: ""
+          - name: Windows
+            os: windows-latest
+            features: ""
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
@@ -45,7 +54,7 @@ jobs:
         run: cargo build --release ${{ matrix.features }}
 
       - name: Test
-        run: cargo test ${{ matrix.features }}
+        run: cargo test --no-fail-fast ${{ matrix.features }}
         env:
           # Fail, rather than skip, when a tool that `rz` is compared with is
           # missing from the runner.

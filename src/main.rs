@@ -714,7 +714,7 @@ fn run(cli: Cli) -> Result<()> {
                         // indistinguishable from a run without the flag.
                         let dest = if one_top_level {
                             match &output {
-                                Some(dir) => dir.join(&dest),
+                                Some(dir) => filter::with_forward_slashes(&dir.join(&dest)),
                                 None => dest,
                             }
                         } else {

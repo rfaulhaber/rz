@@ -131,6 +131,9 @@ impl OutputFile {
     }
 
     /// Flush the finished archive to disk and move it into place.
+    ///
+    /// Readers of the archive being replaced have to be dropped before this,
+    /// because Windows refuses to replace a file that is open.
     pub(crate) fn commit(self) -> Result<()> {
         // Pipes and devices reject fsync.
         if self.file().metadata()?.is_file() {

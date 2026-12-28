@@ -200,7 +200,7 @@ pub fn apply_path_rewrites(
         Utf8PathBuf::from(s)
     };
     safe_entry_path(combined.as_str())?;
-    Ok(combined)
+    Ok(with_forward_slashes(&combined))
 }
 
 /// Map an archive-relative path through the full rewrite chain an extracted
@@ -251,7 +251,7 @@ fn normalize_rel_path(p: &Utf8Path) -> Utf8PathBuf {
     if normalized.as_str().is_empty() {
         Utf8PathBuf::from(".")
     } else {
-        normalized
+        with_forward_slashes(&normalized)
     }
 }
 
@@ -267,8 +267,13 @@ fn normalize_rel_path(p: &Utf8Path) -> Utf8PathBuf {
 /// This is the single source of truth for VCS-aware walking configuration.
 /// Used by tar compress, zip compress, 7z compress, and dry-run collection.
 pub fn vcs_walker(dir: &Utf8Path, follow_symlinks: bool) -> ignore::Walk {
+    vcs_walk_builder(dir, follow_symlinks).build()
+}
+
+fn vcs_walk_builder(dir: &Utf8Path, follow_symlinks: bool) -> ignore::WalkBuilder {
     let in_repository = is_in_repository(dir);
-    ignore::WalkBuilder::new(dir.as_std_path())
+    let mut builder = ignore::WalkBuilder::new(dir.as_std_path());
+    builder
         .standard_filters(false)
         .parents(in_repository)
         .require_git(in_repository)
@@ -276,8 +281,8 @@ pub fn vcs_walker(dir: &Utf8Path, follow_symlinks: bool) -> ignore::Walk {
         .git_global(true)
         .git_exclude(true)
         .follow_links(follow_symlinks)
-        .sort_by_file_name(|a, b| a.cmp(b))
-        .build()
+        .sort_by_file_name(|a, b| a.cmp(b));
+    builder
 }
 
 /// Returns `true` when `dir` or a directory above it is the top of a repository.
@@ -504,7 +509,7 @@ where
         let rel_str = relative
             .to_str()
             .ok_or_else(|| Error::InvalidUtf8Path(relative.display().to_string()))?;
-        let archive_name = format!("{prefix}/{rel_str}");
+        let archive_name = format!("{prefix}/{}", with_forward_slashes(Utf8Path::new(rel_str)));
 
         if matches(&opts.excludes, &archive_name) {
             continue;
@@ -545,21 +550,36 @@ fn cycle_link(error: &ignore::Error) -> Option<String> {
 /// Validate that an archive entry path does not escape the output directory.
 ///
 /// Rejects paths containing `..` components to prevent "zip-slip" style
-/// path-traversal attacks (CVE-2018-1002200).  The check is purely lexical —
-/// it does not touch the filesystem — so it works before any directories are
-/// created.
+/// path-traversal attacks (CVE-2018-1002200), and paths that start at a root or
+/// name a drive, because joining those with the output directory drops it.  The
+/// check is purely lexical — it does not touch the filesystem — so it works
+/// before any directories are created.
 pub fn safe_entry_path(name: &str) -> Result<()> {
-    // Check for ".." components that could escape the output directory.
+    use camino::Utf8Component::{CurDir, Normal, Prefix};
+
     for component in Utf8Path::new(name).components() {
-        if matches!(component, camino::Utf8Component::ParentDir) {
+        let is_safe = match component {
+            CurDir => true,
+            // Windows sees no drive in `./C:/x`, until the `.` is dropped.
+            Normal(part) => !matches!(Utf8Path::new(part).components().next(), Some(Prefix(_))),
+            _ => false,
+        };
+        if !is_safe {
             return Err(Error::PathTraversal(name.to_owned()));
         }
     }
-    // Also reject absolute paths.
-    if Utf8Path::new(name).is_absolute() {
-        return Err(Error::PathTraversal(name.to_owned()));
-    }
     Ok(())
+}
+
+/// Spell `path` the way archives do, with `/` between components.
+pub fn with_forward_slashes(path: &Utf8Path) -> Utf8PathBuf {
+    if std::path::MAIN_SEPARATOR == '/' {
+        path.to_owned()
+    } else {
+        path.as_str()
+            .replace(std::path::MAIN_SEPARATOR, "/")
+            .into()
+    }
 }
 
 /// Check, from the names alone, that the symlink `link` stays inside the output
@@ -667,8 +687,11 @@ pub fn input_base_name(input: &Utf8Path) -> Result<String> {
     if let Some(name) = input.file_name() {
         return Ok(name.to_owned());
     }
-    if !input.as_str().split('/').any(|c| c == "..") {
-        return Ok(input.as_str().to_owned());
+    if !input
+        .components()
+        .any(|c| matches!(c, camino::Utf8Component::ParentDir))
+    {
+        return Ok(with_forward_slashes(input).into_string());
     }
     let canonical = input.canonicalize_utf8()?;
     match canonical.file_name() {
@@ -747,7 +770,8 @@ fn try_reading(path: &Utf8Path, follow_symlinks: bool) -> std::io::Result<()> {
 ///   so that `rz compress * -o out.tar` can be repeated.
 /// - An input given twice is kept once.  Different inputs that would be stored
 ///   under the same name are reported as [`Error::DuplicateInputName`], because
-///   only one of them would survive extraction.
+///   only one of them would survive extraction.  The contents of `.` count too:
+///   they are stored without a directory in front.
 /// - If no inputs survive validation, returns [`Error::NoReadableInputs`]
 ///   so we never write an empty archive.
 ///
@@ -757,10 +781,10 @@ pub fn validate_inputs(
     inputs: &[Utf8PathBuf],
     opts: &CompressOpts<'_>,
 ) -> Result<Vec<Utf8PathBuf>> {
-    use std::collections::hash_map::Entry;
+    use std::collections::btree_map::Entry;
 
     let mut valid = Vec::with_capacity(inputs.len());
-    let mut names = std::collections::HashMap::new();
+    let mut names = std::collections::BTreeMap::new();
     for input in inputs {
         let name = input.file_name().unwrap_or(input.as_str());
         if matches(&opts.excludes, name) {
@@ -811,7 +835,66 @@ pub fn validate_inputs(
     if valid.is_empty() {
         return Err(Error::NoReadableInputs);
     }
+    if let Some(dot) = names.remove(Utf8Path::new("."))
+        && !names.is_empty()
+        && !opts.no_recursion
+    {
+        let stored = top_level_names(dot, opts);
+        for (name, input) in names {
+            if !stored.contains(name.as_str()) {
+                continue;
+            }
+            let inside = Utf8PathBuf::from(format!("./{name}"));
+            if locate_input(&inside)? != locate_input(input)? {
+                return Err(Error::DuplicateInputName {
+                    name: name.into_string(),
+                    first: inside,
+                    second: input.clone(),
+                });
+            }
+            valid.retain(|kept| kept != input);
+        }
+    }
     Ok(valid)
+}
+
+/// The names of what [`walk_dir`] finds directly in `dir` and the formats go on
+/// to store.  Errors are left for the walk itself to report.
+fn top_level_names(dir: &Utf8Path, opts: &CompressOpts<'_>) -> std::collections::HashSet<String> {
+    let paths: Vec<_> = if opts.exclude_vcs_ignores {
+        vcs_walk_builder(dir, opts.follow_symlinks)
+            .max_depth(Some(1))
+            .build()
+            .flatten()
+            .filter(|entry| entry.depth() == 1)
+            .map(ignore::DirEntry::into_path)
+            .collect()
+    } else {
+        fs_err::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect()
+    };
+    paths
+        .iter()
+        .filter_map(|path| {
+            let path = Utf8Path::from_path(path)?;
+            let name = path.file_name()?;
+            let meta = stat_input_raw(path, opts.follow_symlinks).ok()?;
+            let left_out = matches(&opts.excludes, name)
+                || (!meta.is_dir()
+                    && (is_skipped_file(path, opts)
+                        || !passes_time_filter(
+                            fs_mtime_secs(&meta),
+                            opts.newer_than,
+                            opts.older_than,
+                        )))
+                || (opts.ignore_failed_read && try_reading(path, opts.follow_symlinks).is_err());
+            (!left_out).then(|| name.to_owned())
+        })
+        .collect()
 }
 
 /// Resolve the directory an input is in, but not the input itself: a symlink is
@@ -1514,10 +1597,7 @@ fn unpack_tar_entries<R: std::io::Read>(
         let entry_type = entry.header().entry_type();
         if entry_type == tar::EntryType::Link
             && let Some(target) = entry.link_name()?
-            && (target.is_absolute()
-                || target
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir)))
+            && safe_entry_path(&target.to_string_lossy()).is_err()
         {
             return Err(Error::PathTraversal(format!(
                 "{orig_path} -> {}",

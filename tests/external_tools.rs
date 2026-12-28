@@ -25,8 +25,9 @@ const PASSWORD: &str = "correct horse";
 const MTIME: u64 = 1_600_000_000;
 
 /// Symlinks in the test tree, as name and target.  The slices differ in what
-/// the extracting tool accepts: recent 7-Zip refuses every target with a `..`, and
-/// `rz` refuses those that leave the output directory.
+/// the extracting tool accepts: recent 7-Zip refuses every target with a `..`,
+/// `rz` refuses those that leave the output directory, and so does the `unzip`
+/// that comes with macOS.
 const LINKS: [(&str, &str); 4] = [
     ("link", "hello.txt"),
     ("sub/up", "../hello.txt"),
@@ -34,6 +35,11 @@ const LINKS: [(&str, &str); 4] = [
     ("sub/outside", "../../elsewhere"),
 ];
 const LINKS_FOR_RZ: &[(&str, &str)] = LINKS.split_at(2).0;
+const LINKS_FOR_UNZIP: &[(&str, &str)] = if cfg!(target_os = "macos") {
+    LINKS_FOR_RZ
+} else {
+    &LINKS
+};
 const LINKS_FOR_7ZIP: &[(&str, &str)] = LINKS.split_at(1).0;
 
 fn rz(dir: &Utf8Path) -> Command {
@@ -43,6 +49,8 @@ fn rz(dir: &Utf8Path) -> Command {
 fn command(program: &str, dir: &Utf8Path) -> Command {
     let mut cmd = Command::new(program);
     cmd.current_dir(dir).stdin(Stdio::null());
+    // Without this, `tar` on macOS stores extended attributes as extra files.
+    cmd.env("COPYFILE_DISABLE", "1");
     cmd
 }
 
@@ -248,7 +256,7 @@ fn unzip_extracts_rz_archives() -> TestResult {
         return Ok(());
     }
     let (_guard, tmp) = temp_utf8_dir()?;
-    build_tree(&tmp, &LINKS)?;
+    build_tree(&tmp, LINKS_FOR_UNZIP)?;
     run(rz(&tmp).args(["compress", "tree", "-o", "a.zip"]))?;
     run(command("unzip", &tmp).args(["-tq", "a.zip"]))?;
     run(command("unzip", &tmp).args(["-q", "a.zip", "-d", "out"]))?;

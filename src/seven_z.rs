@@ -298,8 +298,11 @@ impl<'a> SevenZPacker<'a> {
 /// 7-Zip's marker that the high 16 bits of the attributes word carry a Unix
 /// `st_mode` (`FILE_ATTRIBUTE_UNIX_EXTENSION` in the p7zip source).
 const ATTR_UNIX_EXTENSION: u32 = 0x8000;
+#[cfg(unix)]
 const ATTR_READONLY: u32 = 0x1;
+#[cfg(unix)]
 const ATTR_DIRECTORY: u32 = 0x10;
+#[cfg(unix)]
 const ATTR_ARCHIVE: u32 = 0x20;
 
 /// Encode a Unix mode the way p7zip's `Get_WinAttribPosix_From_PosixMode`

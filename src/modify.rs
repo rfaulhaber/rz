@@ -493,6 +493,7 @@ fn tar_compressed_append(
     builder.follow_symlinks(opts.follow_symlinks);
     append_inputs_with_index(&mut builder, inputs, &opts, archive_idx.as_ref())?;
     builder.into_inner()?.finish()?.flush()?;
+    drop(reader);
     out.commit()
 }
 
@@ -510,6 +511,7 @@ fn tar_remove(archive: &Utf8Path, paths: &NamedPaths) -> Result<()> {
 
     builder.into_inner()?.flush()?;
     paths.check()?;
+    drop(reader);
     out.commit()
 }
 
@@ -528,6 +530,7 @@ fn tar_compressed_remove(
     copy_raw_entries(&mut builder, &mut reader, &mut keep)?;
     builder.into_inner()?.finish()?.flush()?;
     paths.check()?;
+    drop(reader);
     out.commit()
 }
 
@@ -658,6 +661,7 @@ fn zip_rewrite_with(
         packer.add(item)?;
     }
     packer.finish()?.finish()?;
+    drop(src);
     out.commit()
 }
 
@@ -690,5 +694,6 @@ fn zip_remove(archive: &Utf8Path, paths: &NamedPaths) -> Result<()> {
 
     dst.finish()?;
     paths.check()?;
+    drop(src);
     out.commit()
 }
