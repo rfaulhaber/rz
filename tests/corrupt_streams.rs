@@ -203,8 +203,7 @@ fn zero_padding_after_gzip_is_accepted() -> TestResult {
     Ok(())
 }
 
-/// Offset of every zstd frame in an archive written by rz, which emits one
-/// frame per 1 MiB of tar.
+/// Offset of every zstd frame in an archive.
 fn zstd_frame_offsets(bytes: &[u8]) -> Vec<usize> {
     const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
     (0..bytes.len().saturating_sub(3))
@@ -212,7 +211,8 @@ fn zstd_frame_offsets(bytes: &[u8]) -> Vec<usize> {
         .collect()
 }
 
-/// An archive of three highly compressible files that spans several frames.
+/// An archive of three files that spans several frames, one per 1 MiB of tar at
+/// level 0.
 fn multi_frame_archive(tmp: &Utf8Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let tree = tmp.join("tree");
     fs_err::create_dir(&tree)?;
@@ -220,7 +220,7 @@ fn multi_frame_archive(tmp: &Utf8Path) -> Result<Vec<u8>, Box<dyn std::error::Er
         fs_err::write(tree.join(name), vec![name.as_bytes()[0]; 1_500_000])?;
     }
     let archive = tmp.join("a.tar.zst");
-    tar_zst::compress(&[tree], &archive, &default_compress_opts(None))?;
+    tar_zst::compress(&[tree], &archive, &default_compress_opts(Some(0)))?;
     let bytes = fs_err::read(&archive)?;
     assert!(zstd_frame_offsets(&bytes).len() >= 3);
     Ok(bytes)

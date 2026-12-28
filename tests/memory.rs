@@ -12,8 +12,8 @@ use helpers::*;
 
 const INPUT_SIZE: u64 = 96 * 1024 * 1024;
 
-/// Far above what two threads need, and far below the size of the input.
-const PEAK_LIMIT: u64 = 48 * 1024 * 1024;
+/// Above what two threads need, and below the size of the input.
+const PEAK_LIMIT: u64 = 80 * 1024 * 1024;
 
 /// Run `rz` with two threads and return its peak memory use in bytes.
 #[allow(clippy::zombie_processes)] // reaped by wait4

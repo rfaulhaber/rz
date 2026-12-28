@@ -3,9 +3,11 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use camino::{Utf8Path, Utf8PathBuf};
 use ruzstd::encoding::CompressionLevel;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::filter;
 use crate::output::create_archive;
+#[cfg(feature = "zstd")]
+use crate::parallel;
 use crate::progress::{ArchiveFile, NoProgress, ProgressReport};
 use crate::tar_encoder::{self, BlockWriter, TarEncoder};
 use crate::{ArchiveInfo, CompressOpts, DecompressOpts, Entry};
@@ -41,12 +43,58 @@ pub(crate) fn encoder<'a, W: Write + 'a>(
     writer: W,
     level: Option<u32>,
 ) -> Result<Box<dyn TarEncoder<W> + 'a>> {
-    let level = resolve_zstd_level(level)?;
-    Ok(Box::new(BlockWriter::new(writer, move |block| {
+    match level {
+        Some(0) => Ok(block_encoder(writer, CompressionLevel::Uncompressed)),
+        #[cfg(feature = "zstd")]
+        level => c_encoder(writer, level.unwrap_or(3)),
+        #[cfg(not(feature = "zstd"))]
+        None => Ok(block_encoder(writer, CompressionLevel::Fastest)),
+        #[cfg(not(feature = "zstd"))]
+        Some(_) => Err(crate::error::Error::ZstdLevelUnsupported),
+    }
+}
+
+/// Write one frame for each block with `ruzstd`.
+fn block_encoder<'a, W: Write + 'a>(
+    writer: W,
+    level: CompressionLevel,
+) -> Box<dyn TarEncoder<W> + 'a> {
+    Box::new(BlockWriter::new(writer, move |block| {
         // `ruzstd` panics when its output cannot be written, so it must not
         // write to anything but memory.
         Ok(ruzstd::encoding::compress_to_vec(block, level))
-    })))
+    }))
+}
+
+/// Write a single frame with the C library, which has threads of its own.
+///
+/// Levels end at 19, as they do for `zstd` without `--ultra`: those above need
+/// more memory for extraction than many decoders allow, `ruzstd` among them.
+#[cfg(feature = "zstd")]
+fn c_encoder<'a, W: Write + 'a>(writer: W, level: u32) -> Result<Box<dyn TarEncoder<W> + 'a>> {
+    let level = i32::try_from(level)
+        .ok()
+        .filter(|level| *level <= 19)
+        .ok_or_else(|| {
+            io::Error::other(format!("zstd compression level must be 0..=19 (got {level})"))
+        })?;
+    // Rough figures for the part of the data a thread works on, its result and
+    // the tables of the match finder.
+    let memory_per_thread = if level <= 9 { 64 << 20 } else { 256 << 20 };
+
+    let mut encoder = zstd::stream::write::Encoder::new(writer, level)?;
+    encoder.include_checksum(true)?;
+    // Even a single worker thread splits the data the way several do, so the
+    // output stays the same.
+    encoder.multithread(parallel::threads_within_budget(memory_per_thread))?;
+    Ok(Box::new(encoder))
+}
+
+#[cfg(feature = "zstd")]
+impl<W: Write> TarEncoder<W> for zstd::stream::write::Encoder<'_, W> {
+    fn finish(self: Box<Self>) -> io::Result<W> {
+        (*self).finish()
+    }
 }
 
 // ── Decompress ────────────────────────────────────────────────────────────────
@@ -162,19 +210,6 @@ pub fn info_from_reader<R: std::io::Read>(reader: R) -> Result<ArchiveInfo> {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-
-/// Map an optional user-supplied compression level to a `ruzstd` level.
-///
-/// The pure-Rust `ruzstd` encoder only supports `Uncompressed` and `Fastest`.
-/// Rather than silently ignoring the user's level, we accept `None` (default →
-/// Fastest) and `Some(0)` (→ Uncompressed) and reject everything else.
-fn resolve_zstd_level(level: Option<u32>) -> Result<CompressionLevel> {
-    match level {
-        None => Ok(CompressionLevel::Fastest),
-        Some(0) => Ok(CompressionLevel::Uncompressed),
-        Some(_) => Err(Error::ZstdLevelUnsupported),
-    }
-}
 
 /// Open a `.tar.zst` file and return a multi-frame zstd decoder.
 fn open_decoder<'a>(

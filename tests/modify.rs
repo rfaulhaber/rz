@@ -322,8 +322,8 @@ fn tar_zst_remove_drops_matching() -> TestResult {
     remove_drops_matching(Format::TarZst, ".tar.zst")
 }
 
-// Regression: `tar_zst::compress` emits one independent zstd frame per 1 MiB of
-// tar payload, and the modify read-rewrite must decode *all* of them.  A
+// Regression: at level 0, `tar_zst::compress` emits one independent zstd frame
+// per 1 MiB of tar payload in every build, and the modify read-rewrite must decode *all* of them.  A
 // single-frame decoder (the historical bug) stopped at the first frame and
 // silently truncated the archive to ~1 MiB during append/remove.  Both tests
 // deliberately build a >1 MiB (multi-frame) archive.
@@ -334,7 +334,11 @@ fn tar_zst_multiframe_append_preserves_all_entries() -> TestResult {
     let tree = tmp.join("tree");
     build_large_tree(&tree, 4, 512 * 1024)?; // ~2 MiB uncompressed tar
     let archive = tmp.join("big.tar.zst");
-    compress(&archive, Format::TarZst, std::slice::from_ref(&tree))?;
+    rz_archive::tar_zst::compress(
+        std::slice::from_ref(&tree),
+        &archive,
+        &default_compress_opts(Some(0)),
+    )?;
     assert!(
         zstd_frame_count(&archive)? >= 2,
         "fixture must be multi-frame to exercise the bug; enlarge the tree",
@@ -367,7 +371,11 @@ fn tar_zst_multiframe_remove_preserves_survivors() -> TestResult {
     let tree = tmp.join("tree");
     build_large_tree(&tree, 4, 512 * 1024)?; // ~2 MiB uncompressed tar
     let archive = tmp.join("big.tar.zst");
-    compress(&archive, Format::TarZst, std::slice::from_ref(&tree))?;
+    rz_archive::tar_zst::compress(
+        std::slice::from_ref(&tree),
+        &archive,
+        &default_compress_opts(Some(0)),
+    )?;
     assert!(
         zstd_frame_count(&archive)? >= 2,
         "fixture must be multi-frame to exercise the bug; enlarge the tree",

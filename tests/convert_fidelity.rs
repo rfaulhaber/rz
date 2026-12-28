@@ -271,10 +271,10 @@ fn convert_deletes_extracted_read_only_directories() -> TestResult {
     let src = tmp.join("src.tar");
     fs_err::write(&src, builder.into_inner()?)?;
 
-    // The second conversion fails after extracting, because zstd has no level 19.
+    // The second conversion fails after extracting, because zstd has no level 99.
     for (args, succeeds) in [
         (["--to", "zip", "--level", "6"], true),
-        (["--to", "tar-zst", "--level", "19"], false),
+        (["--to", "tar-zst", "--level", "99"], false),
     ] {
         let out = Command::new(rz_bin())
             .env("TMPDIR", scratch.as_str())

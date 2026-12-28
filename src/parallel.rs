@@ -5,6 +5,18 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
+/// How much memory the threads that compress one archive may use together.
+#[cfg(feature = "zstd")]
+const MEMORY_BUDGET: u64 = 2 << 30;
+
+/// How many threads to use when each of them needs this much memory.
+#[cfg(feature = "zstd")]
+pub(crate) fn threads_within_budget(memory_per_thread: u64) -> u32 {
+    let affordable = u32::try_from(MEMORY_BUDGET / memory_per_thread.max(1)).unwrap_or(u32::MAX);
+    let available = u32::try_from(rayon::current_num_threads()).unwrap_or(u32::MAX);
+    available.min(affordable).max(1)
+}
+
 /// Jobs that are running, or finished and waiting for their turn.
 ///
 /// The jobs hold their input and output in memory, so what they may cost in

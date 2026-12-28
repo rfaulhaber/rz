@@ -1084,6 +1084,7 @@ dependencies = [
  "time",
  "xz2",
  "zip",
+ "zstd",
 ]
 
 [[package]]
